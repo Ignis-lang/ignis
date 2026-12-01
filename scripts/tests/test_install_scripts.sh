@@ -77,13 +77,24 @@ run_install
 check "wrapper-era lib/ignis removed" test ! -e "$PREFIX/lib/ignis"
 check "wrapper replaced by the binary" cmp "$PREFIX/bin/ignis" "$IGNIS_INSTALL_PACKAGE_DIR/ignis"
 
-# fish: the whole file is ours
-FISH="$SANDBOX/ignis.fish"
-SHELL=/usr/bin/fish IGNIS_PROFILE_FILE="$FISH" bash "$INSTALL" --prefix "$PREFIX" </dev/null >/dev/null 2>&1
+# fish: the default conf.d/ignis.fish is the installer's own file
+FISH="$HOME/.config/fish/conf.d/ignis.fish"
+SHELL=/usr/bin/fish env -u IGNIS_PROFILE_FILE bash "$INSTALL" --prefix "$PREFIX" </dev/null >/dev/null 2>&1
 check "fish uses set -gx" grep -qxF "set -gx IGNIS_STD_PATH \"$PREFIX/share/ignis/std\"" "$FISH"
 check "fish uses fish_add_path" grep -qxF "fish_add_path \"$PREFIX/bin\"" "$FISH"
-SHELL=/usr/bin/fish IGNIS_PROFILE_FILE="$FISH" bash "$UNINSTALL" --prefix "$PREFIX" --force </dev/null >/dev/null 2>&1
-check "fish uninstall deletes the file" test ! -e "$FISH"
+SHELL=/usr/bin/fish env -u IGNIS_PROFILE_FILE bash "$UNINSTALL" --prefix "$PREFIX" --force </dev/null >/dev/null 2>&1
+check "fish uninstall deletes its own file" test ! -e "$FISH"
+
+# fish: a user-chosen fish file keeps its own lines
+reset
+USER_FISH="$SANDBOX/config.fish"
+printf 'set -gx EDITOR vim\nalias ll "ls -l"\n' > "$USER_FISH"
+SHELL=/usr/bin/fish IGNIS_PROFILE_FILE="$USER_FISH" bash "$INSTALL" --prefix "$PREFIX" </dev/null >/dev/null 2>&1
+check "user fish file keeps its lines on install" grep -qxF 'set -gx EDITOR vim' "$USER_FISH"
+check "user fish file gets the block" grep -qxF "fish_add_path \"$PREFIX/bin\"" "$USER_FISH"
+SHELL=/usr/bin/fish IGNIS_PROFILE_FILE="$USER_FISH" bash "$UNINSTALL" --prefix "$PREFIX" --force </dev/null >/dev/null 2>&1
+check "user fish file survives uninstall" grep -qxF 'alias ll "ls -l"' "$USER_FISH"
+check "user fish file loses the block" sh -c "! grep -qF 'fish_add_path' '$USER_FISH'"
 
 reset
 run_install

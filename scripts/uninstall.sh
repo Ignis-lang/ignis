@@ -137,6 +137,9 @@ detect_profile() {
   local shell_name
   shell_name="$(basename "${SHELL:-}")"
   PROFILE_FLAVOR="posix"
+  # Only the installer's own conf.d/ignis.fish is written or deleted whole;
+  # any other profile gets just its marked block replaced or removed.
+  PROFILE_OWNED="false"
 
   case "$shell_name" in
     bash) PROFILE_FILE="$HOME/.bashrc" ;;
@@ -144,12 +147,14 @@ detect_profile() {
     fish)
       PROFILE_FILE="$HOME/.config/fish/conf.d/ignis.fish"
       PROFILE_FLAVOR="fish"
+      PROFILE_OWNED="true"
       ;;
     *) PROFILE_FILE="$HOME/.profile" ;;
   esac
 
   if [[ -n "${IGNIS_PROFILE_FILE:-}" ]]; then
     PROFILE_FILE="$IGNIS_PROFILE_FILE"
+    PROFILE_OWNED="false"
   fi
 }
 
@@ -183,7 +188,7 @@ remove_profile_block() {
     return 0
   fi
 
-  if [[ "$PROFILE_FLAVOR" == "posix" ]] && ! profile_markers_balanced "$PROFILE_FILE"; then
+  if [[ "$PROFILE_OWNED" != "true" ]] && ! profile_markers_balanced "$PROFILE_FILE"; then
     warn "$PROFILE_FILE has an unbalanced ignis marker: leaving it untouched"
     return 0
   fi
@@ -193,7 +198,7 @@ remove_profile_block() {
     return 0
   fi
 
-  if [[ "$PROFILE_FLAVOR" == "fish" ]]; then
+  if [[ "$PROFILE_OWNED" == "true" ]]; then
     rm -f "$PROFILE_FILE"
   else
     local tmp_profile

@@ -438,6 +438,9 @@ detect_profile() {
   local shell_name
   shell_name="$(basename "${SHELL:-}")"
   PROFILE_FLAVOR="posix"
+  # Only the installer's own conf.d/ignis.fish is written or deleted whole;
+  # any other profile gets just its marked block replaced or removed.
+  PROFILE_OWNED="false"
 
   case "$shell_name" in
     bash) PROFILE_FILE="$HOME/.bashrc" ;;
@@ -445,12 +448,14 @@ detect_profile() {
     fish)
       PROFILE_FILE="$HOME/.config/fish/conf.d/ignis.fish"
       PROFILE_FLAVOR="fish"
+      PROFILE_OWNED="true"
       ;;
     *) PROFILE_FILE="$HOME/.profile" ;;
   esac
 
   if [[ -n "${IGNIS_PROFILE_FILE:-}" ]]; then
     PROFILE_FILE="$IGNIS_PROFILE_FILE"
+    PROFILE_OWNED="false"
   fi
 }
 
@@ -514,7 +519,7 @@ update_profile() {
   elif [[ -z "${IGNIS_PROFILE_FILE:-}" ]] && [[ ${EUID:-$(id -u)} -eq 0 ]] && [[ -n "${SUDO_USER:-}" ]]; then
     warn "Running as root through sudo: not editing root's shell profile"
     PROFILE_STATE="manual"
-  elif [[ "$PROFILE_FLAVOR" == "posix" ]] && [[ -f "$PROFILE_FILE" ]] && ! profile_markers_balanced "$PROFILE_FILE"; then
+  elif [[ "$PROFILE_OWNED" != "true" ]] && [[ -f "$PROFILE_FILE" ]] && ! profile_markers_balanced "$PROFILE_FILE"; then
     warn "$PROFILE_FILE has an unbalanced '$PROFILE_START_MARK' / '$PROFILE_END_MARK' marker: not editing it"
     PROFILE_STATE="manual"
   fi
@@ -534,7 +539,7 @@ update_profile() {
 
   mkdir -p "$(dirname "$PROFILE_FILE")"
 
-  if [[ "$PROFILE_FLAVOR" == "fish" ]]; then
+  if [[ "$PROFILE_OWNED" == "true" ]]; then
     profile_block > "$PROFILE_FILE"
   else
     local tmp_profile
