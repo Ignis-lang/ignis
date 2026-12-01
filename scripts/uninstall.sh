@@ -177,6 +177,32 @@ profile_skipped_for_sudo() {
   [[ -z "${IGNIS_PROFILE_FILE:-}" ]] && [[ ${EUID:-$(id -u)} -eq 0 ]] && [[ -n "${SUDO_USER:-}" ]]
 }
 
+# Replaces the profile with the content of $2 without truncating it in place:
+# the new text is written next to the real file (a symlinked profile keeps its
+# link), takes the old file's mode, and is renamed over it. A failed write
+# leaves the original profile untouched.
+write_profile_atomically() {
+  local target="$1"
+  local content_file="$2"
+  local real
+  real="$(readlink -f -- "$target" 2>/dev/null)" || real="$target"
+  [[ -n "$real" ]] || real="$target"
+
+  local tmp
+  tmp="$(mktemp "$(dirname -- "$real")/.ignis-profile.XXXXXX")" || return 1
+  if ! cat "$content_file" > "$tmp"; then
+    rm -f "$tmp"
+    return 1
+  fi
+  if [[ -e "$real" ]]; then
+    chmod --reference="$real" "$tmp" 2>/dev/null || true
+  fi
+  if ! mv -f -- "$tmp" "$real"; then
+    rm -f "$tmp"
+    return 1
+  fi
+}
+
 remove_profile_block() {
   if profile_skipped_for_sudo; then
     warn "Running as root through sudo: not editing a shell profile"
@@ -211,7 +237,11 @@ remove_profile_block() {
       { for (i = 0; i < pending; i++) print ""; pending = 0; print }
       END { for (i = 0; i < pending; i++) print "" }
     ' "$PROFILE_FILE" > "$tmp_profile"
-    cat "$tmp_profile" > "$PROFILE_FILE"
+    if ! write_profile_atomically "$PROFILE_FILE" "$tmp_profile"; then
+      rm -f "$tmp_profile"
+      warn "Could not update $PROFILE_FILE; remove the ignis block by hand"
+      return 0
+    fi
     rm -f "$tmp_profile"
   fi
   info "Removed the ignis block from $PROFILE_FILE"
@@ -256,10 +286,8 @@ main() {
 
   step "Removing files"
   rm_safe "$PREFIX/bin/$APP_NAME"
-  # Wrapper-era layout: lib/ignis held only the binary behind the wrapper.
-  if [[ -f "$PREFIX/lib/ignis/ignis-bin" ]]; then
-    rm_rf_safe "$PREFIX/lib/ignis"
-  fi
+  # Wrapper-era layout: only the binary in lib/ignis is ours.
+  rm_safe "$PREFIX/lib/ignis/ignis-bin"
   rm_rf_safe "$PREFIX/share/ignis/std"
 
   remove_profile_block

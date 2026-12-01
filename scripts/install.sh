@@ -399,7 +399,7 @@ install_files() {
     echo "[DRY-RUN] install -m 755 $source_dir/ignis $PREFIX/bin/ignis"
     echo "[DRY-RUN] cp -r $source_dir/std $PREFIX/share/ignis/std"
     if [[ -f "$PREFIX/lib/ignis/ignis-bin" ]]; then
-      echo "[DRY-RUN] rm -rf $PREFIX/lib/ignis (wrapper-era layout)"
+      echo "[DRY-RUN] rm -f $PREFIX/lib/ignis/ignis-bin (wrapper-era layout)"
     fi
     return 0
   fi
@@ -419,17 +419,20 @@ install_files() {
   mkdir_safe "$PREFIX/bin"
   mkdir_safe "$PREFIX/share/ignis"
 
-  # Older installs put the binary in lib/ignis behind a wrapper script.
-  if [[ -f "$PREFIX/lib/ignis/ignis-bin" ]]; then
-    info "Removing the previous wrapper layout: $PREFIX/lib/ignis"
-    rm -rf "$PREFIX/lib/ignis"
-  fi
-
   # The compiler finds PREFIX/share/ignis/std next to itself; no wrapper needed.
   # `install` replaces the file instead of writing into a running binary.
   install -m 755 "$source_dir/ignis" "$PREFIX/bin/ignis"
   rm -rf "$PREFIX/share/ignis/std"
   cp -r "$source_dir/std" "$PREFIX/share/ignis/std"
+
+  # Older installs put the binary in lib/ignis behind a wrapper script. It goes
+  # only once the new binary is in place, so a failed install keeps the old one,
+  # and only the binary goes: anything else in lib/ignis is not ours.
+  if [[ -f "$PREFIX/lib/ignis/ignis-bin" ]]; then
+    info "Removing the previous wrapper layout: $PREFIX/lib/ignis/ignis-bin"
+    rm -f "$PREFIX/lib/ignis/ignis-bin"
+    rmdir "$PREFIX/lib/ignis" 2>/dev/null || true
+  fi
 }
 
 # The profile file the installer edits, and the shell flavor of its content
@@ -456,6 +459,32 @@ detect_profile() {
   if [[ -n "${IGNIS_PROFILE_FILE:-}" ]]; then
     PROFILE_FILE="$IGNIS_PROFILE_FILE"
     PROFILE_OWNED="false"
+  fi
+}
+
+# Replaces the profile with the content of $2 without truncating it in place:
+# the new text is written next to the real file (a symlinked profile keeps its
+# link), takes the old file's mode, and is renamed over it. A failed write
+# leaves the original profile untouched.
+write_profile_atomically() {
+  local target="$1"
+  local content_file="$2"
+  local real
+  real="$(readlink -f -- "$target" 2>/dev/null)" || real="$target"
+  [[ -n "$real" ]] || real="$target"
+
+  local tmp
+  tmp="$(mktemp "$(dirname -- "$real")/.ignis-profile.XXXXXX")" || return 1
+  if ! cat "$content_file" > "$tmp"; then
+    rm -f "$tmp"
+    return 1
+  fi
+  if [[ -e "$real" ]]; then
+    chmod --reference="$real" "$tmp" 2>/dev/null || true
+  fi
+  if ! mv -f -- "$tmp" "$real"; then
+    rm -f "$tmp"
+    return 1
   fi
 }
 
@@ -551,7 +580,12 @@ update_profile() {
       echo >> "$tmp_profile"
     fi
     profile_block >> "$tmp_profile"
-    cat "$tmp_profile" > "$PROFILE_FILE"
+    if ! write_profile_atomically "$PROFILE_FILE" "$tmp_profile"; then
+      rm -f "$tmp_profile"
+      warn "Could not update $PROFILE_FILE; it was left unchanged"
+      PROFILE_STATE="manual"
+      return 0
+    fi
     rm -f "$tmp_profile"
   fi
 
@@ -626,6 +660,12 @@ main() {
 
   if [[ -n "${IGNIS_INSTALL_PACKAGE_DIR:-}" ]]; then
     info "Using package directory $IGNIS_INSTALL_PACKAGE_DIR"
+    if [[ "$BUILD_FROM_SOURCE" == "true" ]]; then
+      warn "IGNIS_INSTALL_PACKAGE_DIR is set: ignoring --build"
+    fi
+    if [[ "$VERSION" != "latest" ]]; then
+      warn "IGNIS_INSTALL_PACKAGE_DIR is set: ignoring --version $VERSION"
+    fi
     install_files "$IGNIS_INSTALL_PACKAGE_DIR"
   elif [[ "$BUILD_FROM_SOURCE" == "true" ]]; then
     build_from_source "$tmp_dir" "$VERSION"

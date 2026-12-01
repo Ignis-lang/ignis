@@ -204,4 +204,57 @@ if [[ "$(id -u)" -eq 0 ]]; then
   check "sudo install prints the lines" grep -qF 'export IGNIS_STD_PATH=' "$SANDBOX/out.txt"
 fi
 
+# T6: the profile is replaced by a rename next to the real file, never
+# truncated in place, so a failed write cannot leave it half written
+reset
+chmod 640 "$IGNIS_PROFILE_FILE"
+inode_before="$(stat -c %i "$IGNIS_PROFILE_FILE")"
+run_install
+check "profile replaced by rename (new inode)" test "$(stat -c %i "$IGNIS_PROFILE_FILE")" != "$inode_before"
+check "profile mode kept" test "$(stat -c %a "$IGNIS_PROFILE_FILE")" = 640
+check "no temporary profile left behind" sh -c "! ls -A '$(dirname "$IGNIS_PROFILE_FILE")' | grep -q '^\.ignis-profile\.'"
+REAL_PROFILE="$SANDBOX/dotfiles/bashrc"
+mkdir -p "$SANDBOX/dotfiles"
+printf 'export BAR=1\n' > "$REAL_PROFILE"
+ln -sf "$REAL_PROFILE" "$IGNIS_PROFILE_FILE"
+run_install
+check "symlinked profile stays a symlink" test -L "$IGNIS_PROFILE_FILE"
+check "symlink target gets the block" grep -qxF '# >>> ignis >>>' "$REAL_PROFILE"
+check "symlink target keeps its lines" grep -qxF 'export BAR=1' "$REAL_PROFILE"
+bash "$UNINSTALL" --prefix "$PREFIX" --force </dev/null >/dev/null 2>&1
+check "uninstall keeps the symlink" test -L "$IGNIS_PROFILE_FILE"
+check "uninstall strips the block from the target" sh -c "! grep -qF '# >>> ignis >>>' '$REAL_PROFILE'"
+rm -f "$IGNIS_PROFILE_FILE"
+
+# T6: the wrapper-era binary goes, other files in lib/ignis stay
+reset
+mkdir -p "$PREFIX/lib/ignis"
+echo old > "$PREFIX/lib/ignis/ignis-bin"
+echo mine > "$PREFIX/lib/ignis/plugin"
+run_install
+check "wrapper-era ignis-bin removed" test ! -e "$PREFIX/lib/ignis/ignis-bin"
+check "other lib/ignis files kept by install" test -f "$PREFIX/lib/ignis/plugin"
+echo old > "$PREFIX/lib/ignis/ignis-bin"
+bash "$UNINSTALL" --prefix "$PREFIX" --force </dev/null >/dev/null 2>&1
+check "uninstall removes wrapper-era ignis-bin" test ! -e "$PREFIX/lib/ignis/ignis-bin"
+check "other lib/ignis files kept by uninstall" test -f "$PREFIX/lib/ignis/plugin"
+
+# T6: a failed binary install keeps the previous wrapper-era install working
+if [[ ${EUID:-$(id -u)} -ne 0 ]]; then
+  reset
+  mkdir -p "$PREFIX/lib/ignis" "$PREFIX/bin"
+  echo old > "$PREFIX/lib/ignis/ignis-bin"
+  chmod 555 "$PREFIX/bin"
+  run_install
+  chmod 755 "$PREFIX/bin"
+  check "failed install keeps the wrapper-era binary" test -f "$PREFIX/lib/ignis/ignis-bin"
+fi
+
+# T6: flags the package directory overrides are named, not silently dropped
+reset
+run_install --version v9.9.9
+check "package dir warns about ignored --version" grep -qF -- "--version" "$SANDBOX/out.txt"
+run_install --build
+check "package dir warns about ignored --build" grep -qF -- "--build" "$SANDBOX/out.txt"
+
 exit "$FAILED"
