@@ -61,9 +61,29 @@
 //! | `sort`       | `(&T, &T) -> i32`                             | In-place insertion sort               |
 //! | `map<U>`     | `(&T) -> U` → `Vector<U>`                    | Transform each element                |
 //! | `fold<U>`    | `U, (U, &T) -> U` → `U`                      | Fold with initial value               |
+//! | `sorted`     | `(self, (&T, &T) -> i32)` → `Vector<T>`      | Sort and return the vector, consuming |
 //! | `take`       | `(self, u64)` → `Vector<T>`                  | Keep the first `n` elements, consuming |
 //!
 //! All callbacks are `@noescape`: the closure must not outlive the method call.
+//!
+//! ## Numeric Aggregates
+//!
+//! Free functions exported from `std::vector`, overloaded for `i8`, `i16`, `i32`, `i64`,
+//! `u8`, `u16`, `u32`, `u64`, `f32` and `f64` (a `Vector<T>` method cannot bound `T` to
+//! numbers). They take the vector by reference: `sum(&values)`.
+//!
+//! | Function  | Result      | Empty vector |
+//! |-----------|-------------|--------------|
+//! | `sum`     | `T`         | `0`          |
+//! | `product` | `T`         | `1`          |
+//! | `min`     | `Option<T>` | `NONE`       |
+//! | `max`     | `Option<T>` | `NONE`       |
+//! | `average` | `Option<f64>` | `NONE`     |
+//!
+//! `sum` and `product` use ordinary arithmetic in `T`, so they follow its overflow
+//! behavior. `average` accumulates in an `f64`, so `i64`/`u64` inputs cannot overflow.
+//! `min` and `max` compare with `<` and `>`: with `f64`/`f32` a `NaN` never replaces the
+//! current best, so a `NaN` first element is returned as is.
 //!
 //! ## Safety Notes
 //!
@@ -764,6 +784,30 @@ export record Vector<@owns T> {
     }
   }
 
+  /// Sorts the vector and returns it, consuming `self`.
+  ///
+  /// Same ordering and algorithm as `sort`, but the vector is moved in and out
+  /// so the call can sit in the middle of a chain. `sort` is unchanged and
+  /// still sorts in place.
+  ///
+  /// # Example
+  ///
+  /// ```ignis
+  ///
+  /// let mut v: Vector<i32> = Vector::new<i32>();
+  /// v.push(3);
+  /// v.push(1);
+  /// v.push(2);
+  ///
+  /// let ordered: Vector<i32> = v.sorted((a: &i32, b: &i32): i32 -> { return *a - *b; });
+  /// // ordered is [1, 2, 3]; v was moved
+  /// ```
+  public sorted(self, @noescape compare: (&T, &T) -> i32): Vector<T> {
+    let mut result: Vector<T> = self;
+    result.sort(compare);
+    return result;
+  }
+
   /// Keeps the first `count` elements and returns the vector, consuming `self`.
   ///
   /// Elements past `count` are dropped in place. When `count` is greater than
@@ -921,4 +965,1267 @@ export record Vector<@owns T> {
     self.length = 0;
     self.capacity = 0;
   }
+}
+
+// Numeric aggregates over `Vector<T>`: free functions overloaded per numeric type, because a
+// `Vector<T>` method cannot add a numeric bound to `T`.
+
+/// Adds up the elements of `values`; an empty vector gives `0`.
+///
+/// The result has the element type and uses ordinary `i8` arithmetic, so it
+/// follows that type's overflow behavior.
+///
+/// # Example
+///
+/// ```ignis
+///
+/// let mut values: Vector<i8> = Vector::new<i8>();
+/// values.push(1 as i8);
+/// values.push(1 as i8);
+/// let total: i8 = sum(&values);  // 2
+/// ```
+export function sum(values: &Vector<i8>): i8 {
+  let items: i8[] = values.toSlice();
+  let mut total: i8 = 0 as i8;
+  let mut index: u64 = 0;
+  while (index < values.length()) {
+    total += items[index];
+    index += 1;
+  }
+  return total;
+}
+
+/// Multiplies the elements of `values`; an empty vector gives `1`.
+///
+/// The result has the element type and uses ordinary `i8` arithmetic, so it
+/// follows that type's overflow behavior.
+///
+/// # Example
+///
+/// ```ignis
+///
+/// let mut values: Vector<i8> = Vector::new<i8>();
+/// values.push(1 as i8);
+/// let result: i8 = product(&values);  // 1
+/// ```
+export function product(values: &Vector<i8>): i8 {
+  let items: i8[] = values.toSlice();
+  let mut result: i8 = 1 as i8;
+  let mut index: u64 = 0;
+  while (index < values.length()) {
+    result *= items[index];
+    index += 1;
+  }
+  return result;
+}
+
+/// Returns the smallest element of `values`, or `Option::NONE` when it is empty.
+///
+/// # Example
+///
+/// ```ignis
+///
+/// let values: Vector<i8> = Vector::new<i8>();
+/// let smallest: Option<i8> = min(&values);  // NONE
+/// ```
+export function min(values: &Vector<i8>): Option<i8> {
+  let items: i8[] = values.toSlice();
+  if (values.length() == 0) {
+    return Option::NONE;
+  }
+  let mut best: i8 = items[0];
+  let mut index: u64 = 1;
+  while (index < values.length()) {
+    if (items[index] < best) {
+      best = items[index];
+    }
+    index += 1;
+  }
+  return Option::SOME(best);
+}
+
+/// Returns the largest element of `values`, or `Option::NONE` when it is empty.
+///
+/// # Example
+///
+/// ```ignis
+///
+/// let values: Vector<i8> = Vector::new<i8>();
+/// let largest: Option<i8> = max(&values);  // NONE
+/// ```
+export function max(values: &Vector<i8>): Option<i8> {
+  let items: i8[] = values.toSlice();
+  if (values.length() == 0) {
+    return Option::NONE;
+  }
+  let mut best: i8 = items[0];
+  let mut index: u64 = 1;
+  while (index < values.length()) {
+    if (items[index] > best) {
+      best = items[index];
+    }
+    index += 1;
+  }
+  return Option::SOME(best);
+}
+
+/// Returns the arithmetic mean of `values` as an `f64`, or `Option::NONE`
+/// when it is empty.
+///
+/// The elements are accumulated in an `f64`, so large `i64`/`u64` inputs
+/// cannot overflow; their sum is rounded to `f64` precision.
+///
+/// # Example
+///
+/// ```ignis
+///
+/// let values: Vector<i8> = Vector::new<i8>();
+/// let mean: Option<f64> = average(&values);  // NONE
+/// ```
+export function average(values: &Vector<i8>): Option<f64> {
+  let items: i8[] = values.toSlice();
+  if (values.length() == 0) {
+    return Option::NONE;
+  }
+  let mut total: f64 = 0.0;
+  let mut index: u64 = 0;
+  while (index < values.length()) {
+    total += items[index] as f64;
+    index += 1;
+  }
+  return Option::SOME(total / (values.length() as f64));
+}
+
+/// Adds up the elements of `values`; an empty vector gives `0`.
+///
+/// The result has the element type and uses ordinary `i16` arithmetic, so it
+/// follows that type's overflow behavior.
+///
+/// # Example
+///
+/// ```ignis
+///
+/// let mut values: Vector<i16> = Vector::new<i16>();
+/// values.push(1 as i16);
+/// values.push(1 as i16);
+/// let total: i16 = sum(&values);  // 2
+/// ```
+export function sum(values: &Vector<i16>): i16 {
+  let items: i16[] = values.toSlice();
+  let mut total: i16 = 0 as i16;
+  let mut index: u64 = 0;
+  while (index < values.length()) {
+    total += items[index];
+    index += 1;
+  }
+  return total;
+}
+
+/// Multiplies the elements of `values`; an empty vector gives `1`.
+///
+/// The result has the element type and uses ordinary `i16` arithmetic, so it
+/// follows that type's overflow behavior.
+///
+/// # Example
+///
+/// ```ignis
+///
+/// let mut values: Vector<i16> = Vector::new<i16>();
+/// values.push(1 as i16);
+/// let result: i16 = product(&values);  // 1
+/// ```
+export function product(values: &Vector<i16>): i16 {
+  let items: i16[] = values.toSlice();
+  let mut result: i16 = 1 as i16;
+  let mut index: u64 = 0;
+  while (index < values.length()) {
+    result *= items[index];
+    index += 1;
+  }
+  return result;
+}
+
+/// Returns the smallest element of `values`, or `Option::NONE` when it is empty.
+///
+/// # Example
+///
+/// ```ignis
+///
+/// let values: Vector<i16> = Vector::new<i16>();
+/// let smallest: Option<i16> = min(&values);  // NONE
+/// ```
+export function min(values: &Vector<i16>): Option<i16> {
+  let items: i16[] = values.toSlice();
+  if (values.length() == 0) {
+    return Option::NONE;
+  }
+  let mut best: i16 = items[0];
+  let mut index: u64 = 1;
+  while (index < values.length()) {
+    if (items[index] < best) {
+      best = items[index];
+    }
+    index += 1;
+  }
+  return Option::SOME(best);
+}
+
+/// Returns the largest element of `values`, or `Option::NONE` when it is empty.
+///
+/// # Example
+///
+/// ```ignis
+///
+/// let values: Vector<i16> = Vector::new<i16>();
+/// let largest: Option<i16> = max(&values);  // NONE
+/// ```
+export function max(values: &Vector<i16>): Option<i16> {
+  let items: i16[] = values.toSlice();
+  if (values.length() == 0) {
+    return Option::NONE;
+  }
+  let mut best: i16 = items[0];
+  let mut index: u64 = 1;
+  while (index < values.length()) {
+    if (items[index] > best) {
+      best = items[index];
+    }
+    index += 1;
+  }
+  return Option::SOME(best);
+}
+
+/// Returns the arithmetic mean of `values` as an `f64`, or `Option::NONE`
+/// when it is empty.
+///
+/// The elements are accumulated in an `f64`, so large `i64`/`u64` inputs
+/// cannot overflow; their sum is rounded to `f64` precision.
+///
+/// # Example
+///
+/// ```ignis
+///
+/// let values: Vector<i16> = Vector::new<i16>();
+/// let mean: Option<f64> = average(&values);  // NONE
+/// ```
+export function average(values: &Vector<i16>): Option<f64> {
+  let items: i16[] = values.toSlice();
+  if (values.length() == 0) {
+    return Option::NONE;
+  }
+  let mut total: f64 = 0.0;
+  let mut index: u64 = 0;
+  while (index < values.length()) {
+    total += items[index] as f64;
+    index += 1;
+  }
+  return Option::SOME(total / (values.length() as f64));
+}
+
+/// Adds up the elements of `values`; an empty vector gives `0`.
+///
+/// The result has the element type and uses ordinary `i32` arithmetic, so it
+/// follows that type's overflow behavior.
+///
+/// # Example
+///
+/// ```ignis
+///
+/// let mut values: Vector<i32> = Vector::new<i32>();
+/// values.push(1 as i32);
+/// values.push(1 as i32);
+/// let total: i32 = sum(&values);  // 2
+/// ```
+export function sum(values: &Vector<i32>): i32 {
+  let items: i32[] = values.toSlice();
+  let mut total: i32 = 0 as i32;
+  let mut index: u64 = 0;
+  while (index < values.length()) {
+    total += items[index];
+    index += 1;
+  }
+  return total;
+}
+
+/// Multiplies the elements of `values`; an empty vector gives `1`.
+///
+/// The result has the element type and uses ordinary `i32` arithmetic, so it
+/// follows that type's overflow behavior.
+///
+/// # Example
+///
+/// ```ignis
+///
+/// let mut values: Vector<i32> = Vector::new<i32>();
+/// values.push(1 as i32);
+/// let result: i32 = product(&values);  // 1
+/// ```
+export function product(values: &Vector<i32>): i32 {
+  let items: i32[] = values.toSlice();
+  let mut result: i32 = 1 as i32;
+  let mut index: u64 = 0;
+  while (index < values.length()) {
+    result *= items[index];
+    index += 1;
+  }
+  return result;
+}
+
+/// Returns the smallest element of `values`, or `Option::NONE` when it is empty.
+///
+/// # Example
+///
+/// ```ignis
+///
+/// let values: Vector<i32> = Vector::new<i32>();
+/// let smallest: Option<i32> = min(&values);  // NONE
+/// ```
+export function min(values: &Vector<i32>): Option<i32> {
+  let items: i32[] = values.toSlice();
+  if (values.length() == 0) {
+    return Option::NONE;
+  }
+  let mut best: i32 = items[0];
+  let mut index: u64 = 1;
+  while (index < values.length()) {
+    if (items[index] < best) {
+      best = items[index];
+    }
+    index += 1;
+  }
+  return Option::SOME(best);
+}
+
+/// Returns the largest element of `values`, or `Option::NONE` when it is empty.
+///
+/// # Example
+///
+/// ```ignis
+///
+/// let values: Vector<i32> = Vector::new<i32>();
+/// let largest: Option<i32> = max(&values);  // NONE
+/// ```
+export function max(values: &Vector<i32>): Option<i32> {
+  let items: i32[] = values.toSlice();
+  if (values.length() == 0) {
+    return Option::NONE;
+  }
+  let mut best: i32 = items[0];
+  let mut index: u64 = 1;
+  while (index < values.length()) {
+    if (items[index] > best) {
+      best = items[index];
+    }
+    index += 1;
+  }
+  return Option::SOME(best);
+}
+
+/// Returns the arithmetic mean of `values` as an `f64`, or `Option::NONE`
+/// when it is empty.
+///
+/// The elements are accumulated in an `f64`, so large `i64`/`u64` inputs
+/// cannot overflow; their sum is rounded to `f64` precision.
+///
+/// # Example
+///
+/// ```ignis
+///
+/// let values: Vector<i32> = Vector::new<i32>();
+/// let mean: Option<f64> = average(&values);  // NONE
+/// ```
+export function average(values: &Vector<i32>): Option<f64> {
+  let items: i32[] = values.toSlice();
+  if (values.length() == 0) {
+    return Option::NONE;
+  }
+  let mut total: f64 = 0.0;
+  let mut index: u64 = 0;
+  while (index < values.length()) {
+    total += items[index] as f64;
+    index += 1;
+  }
+  return Option::SOME(total / (values.length() as f64));
+}
+
+/// Adds up the elements of `values`; an empty vector gives `0`.
+///
+/// The result has the element type and uses ordinary `i64` arithmetic, so it
+/// follows that type's overflow behavior.
+///
+/// # Example
+///
+/// ```ignis
+///
+/// let mut values: Vector<i64> = Vector::new<i64>();
+/// values.push(1 as i64);
+/// values.push(1 as i64);
+/// let total: i64 = sum(&values);  // 2
+/// ```
+export function sum(values: &Vector<i64>): i64 {
+  let items: i64[] = values.toSlice();
+  let mut total: i64 = 0 as i64;
+  let mut index: u64 = 0;
+  while (index < values.length()) {
+    total += items[index];
+    index += 1;
+  }
+  return total;
+}
+
+/// Multiplies the elements of `values`; an empty vector gives `1`.
+///
+/// The result has the element type and uses ordinary `i64` arithmetic, so it
+/// follows that type's overflow behavior.
+///
+/// # Example
+///
+/// ```ignis
+///
+/// let mut values: Vector<i64> = Vector::new<i64>();
+/// values.push(1 as i64);
+/// let result: i64 = product(&values);  // 1
+/// ```
+export function product(values: &Vector<i64>): i64 {
+  let items: i64[] = values.toSlice();
+  let mut result: i64 = 1 as i64;
+  let mut index: u64 = 0;
+  while (index < values.length()) {
+    result *= items[index];
+    index += 1;
+  }
+  return result;
+}
+
+/// Returns the smallest element of `values`, or `Option::NONE` when it is empty.
+///
+/// # Example
+///
+/// ```ignis
+///
+/// let values: Vector<i64> = Vector::new<i64>();
+/// let smallest: Option<i64> = min(&values);  // NONE
+/// ```
+export function min(values: &Vector<i64>): Option<i64> {
+  let items: i64[] = values.toSlice();
+  if (values.length() == 0) {
+    return Option::NONE;
+  }
+  let mut best: i64 = items[0];
+  let mut index: u64 = 1;
+  while (index < values.length()) {
+    if (items[index] < best) {
+      best = items[index];
+    }
+    index += 1;
+  }
+  return Option::SOME(best);
+}
+
+/// Returns the largest element of `values`, or `Option::NONE` when it is empty.
+///
+/// # Example
+///
+/// ```ignis
+///
+/// let values: Vector<i64> = Vector::new<i64>();
+/// let largest: Option<i64> = max(&values);  // NONE
+/// ```
+export function max(values: &Vector<i64>): Option<i64> {
+  let items: i64[] = values.toSlice();
+  if (values.length() == 0) {
+    return Option::NONE;
+  }
+  let mut best: i64 = items[0];
+  let mut index: u64 = 1;
+  while (index < values.length()) {
+    if (items[index] > best) {
+      best = items[index];
+    }
+    index += 1;
+  }
+  return Option::SOME(best);
+}
+
+/// Returns the arithmetic mean of `values` as an `f64`, or `Option::NONE`
+/// when it is empty.
+///
+/// The elements are accumulated in an `f64`, so large `i64`/`u64` inputs
+/// cannot overflow; their sum is rounded to `f64` precision.
+///
+/// # Example
+///
+/// ```ignis
+///
+/// let values: Vector<i64> = Vector::new<i64>();
+/// let mean: Option<f64> = average(&values);  // NONE
+/// ```
+export function average(values: &Vector<i64>): Option<f64> {
+  let items: i64[] = values.toSlice();
+  if (values.length() == 0) {
+    return Option::NONE;
+  }
+  let mut total: f64 = 0.0;
+  let mut index: u64 = 0;
+  while (index < values.length()) {
+    total += items[index] as f64;
+    index += 1;
+  }
+  return Option::SOME(total / (values.length() as f64));
+}
+
+/// Adds up the elements of `values`; an empty vector gives `0`.
+///
+/// The result has the element type and uses ordinary `u8` arithmetic, so it
+/// follows that type's overflow behavior.
+///
+/// # Example
+///
+/// ```ignis
+///
+/// let mut values: Vector<u8> = Vector::new<u8>();
+/// values.push(1 as u8);
+/// values.push(1 as u8);
+/// let total: u8 = sum(&values);  // 2
+/// ```
+export function sum(values: &Vector<u8>): u8 {
+  let items: u8[] = values.toSlice();
+  let mut total: u8 = 0 as u8;
+  let mut index: u64 = 0;
+  while (index < values.length()) {
+    total += items[index];
+    index += 1;
+  }
+  return total;
+}
+
+/// Multiplies the elements of `values`; an empty vector gives `1`.
+///
+/// The result has the element type and uses ordinary `u8` arithmetic, so it
+/// follows that type's overflow behavior.
+///
+/// # Example
+///
+/// ```ignis
+///
+/// let mut values: Vector<u8> = Vector::new<u8>();
+/// values.push(1 as u8);
+/// let result: u8 = product(&values);  // 1
+/// ```
+export function product(values: &Vector<u8>): u8 {
+  let items: u8[] = values.toSlice();
+  let mut result: u8 = 1 as u8;
+  let mut index: u64 = 0;
+  while (index < values.length()) {
+    result *= items[index];
+    index += 1;
+  }
+  return result;
+}
+
+/// Returns the smallest element of `values`, or `Option::NONE` when it is empty.
+///
+/// # Example
+///
+/// ```ignis
+///
+/// let values: Vector<u8> = Vector::new<u8>();
+/// let smallest: Option<u8> = min(&values);  // NONE
+/// ```
+export function min(values: &Vector<u8>): Option<u8> {
+  let items: u8[] = values.toSlice();
+  if (values.length() == 0) {
+    return Option::NONE;
+  }
+  let mut best: u8 = items[0];
+  let mut index: u64 = 1;
+  while (index < values.length()) {
+    if (items[index] < best) {
+      best = items[index];
+    }
+    index += 1;
+  }
+  return Option::SOME(best);
+}
+
+/// Returns the largest element of `values`, or `Option::NONE` when it is empty.
+///
+/// # Example
+///
+/// ```ignis
+///
+/// let values: Vector<u8> = Vector::new<u8>();
+/// let largest: Option<u8> = max(&values);  // NONE
+/// ```
+export function max(values: &Vector<u8>): Option<u8> {
+  let items: u8[] = values.toSlice();
+  if (values.length() == 0) {
+    return Option::NONE;
+  }
+  let mut best: u8 = items[0];
+  let mut index: u64 = 1;
+  while (index < values.length()) {
+    if (items[index] > best) {
+      best = items[index];
+    }
+    index += 1;
+  }
+  return Option::SOME(best);
+}
+
+/// Returns the arithmetic mean of `values` as an `f64`, or `Option::NONE`
+/// when it is empty.
+///
+/// The elements are accumulated in an `f64`, so large `i64`/`u64` inputs
+/// cannot overflow; their sum is rounded to `f64` precision.
+///
+/// # Example
+///
+/// ```ignis
+///
+/// let values: Vector<u8> = Vector::new<u8>();
+/// let mean: Option<f64> = average(&values);  // NONE
+/// ```
+export function average(values: &Vector<u8>): Option<f64> {
+  let items: u8[] = values.toSlice();
+  if (values.length() == 0) {
+    return Option::NONE;
+  }
+  let mut total: f64 = 0.0;
+  let mut index: u64 = 0;
+  while (index < values.length()) {
+    total += items[index] as f64;
+    index += 1;
+  }
+  return Option::SOME(total / (values.length() as f64));
+}
+
+/// Adds up the elements of `values`; an empty vector gives `0`.
+///
+/// The result has the element type and uses ordinary `u16` arithmetic, so it
+/// follows that type's overflow behavior.
+///
+/// # Example
+///
+/// ```ignis
+///
+/// let mut values: Vector<u16> = Vector::new<u16>();
+/// values.push(1 as u16);
+/// values.push(1 as u16);
+/// let total: u16 = sum(&values);  // 2
+/// ```
+export function sum(values: &Vector<u16>): u16 {
+  let items: u16[] = values.toSlice();
+  let mut total: u16 = 0 as u16;
+  let mut index: u64 = 0;
+  while (index < values.length()) {
+    total += items[index];
+    index += 1;
+  }
+  return total;
+}
+
+/// Multiplies the elements of `values`; an empty vector gives `1`.
+///
+/// The result has the element type and uses ordinary `u16` arithmetic, so it
+/// follows that type's overflow behavior.
+///
+/// # Example
+///
+/// ```ignis
+///
+/// let mut values: Vector<u16> = Vector::new<u16>();
+/// values.push(1 as u16);
+/// let result: u16 = product(&values);  // 1
+/// ```
+export function product(values: &Vector<u16>): u16 {
+  let items: u16[] = values.toSlice();
+  let mut result: u16 = 1 as u16;
+  let mut index: u64 = 0;
+  while (index < values.length()) {
+    result *= items[index];
+    index += 1;
+  }
+  return result;
+}
+
+/// Returns the smallest element of `values`, or `Option::NONE` when it is empty.
+///
+/// # Example
+///
+/// ```ignis
+///
+/// let values: Vector<u16> = Vector::new<u16>();
+/// let smallest: Option<u16> = min(&values);  // NONE
+/// ```
+export function min(values: &Vector<u16>): Option<u16> {
+  let items: u16[] = values.toSlice();
+  if (values.length() == 0) {
+    return Option::NONE;
+  }
+  let mut best: u16 = items[0];
+  let mut index: u64 = 1;
+  while (index < values.length()) {
+    if (items[index] < best) {
+      best = items[index];
+    }
+    index += 1;
+  }
+  return Option::SOME(best);
+}
+
+/// Returns the largest element of `values`, or `Option::NONE` when it is empty.
+///
+/// # Example
+///
+/// ```ignis
+///
+/// let values: Vector<u16> = Vector::new<u16>();
+/// let largest: Option<u16> = max(&values);  // NONE
+/// ```
+export function max(values: &Vector<u16>): Option<u16> {
+  let items: u16[] = values.toSlice();
+  if (values.length() == 0) {
+    return Option::NONE;
+  }
+  let mut best: u16 = items[0];
+  let mut index: u64 = 1;
+  while (index < values.length()) {
+    if (items[index] > best) {
+      best = items[index];
+    }
+    index += 1;
+  }
+  return Option::SOME(best);
+}
+
+/// Returns the arithmetic mean of `values` as an `f64`, or `Option::NONE`
+/// when it is empty.
+///
+/// The elements are accumulated in an `f64`, so large `i64`/`u64` inputs
+/// cannot overflow; their sum is rounded to `f64` precision.
+///
+/// # Example
+///
+/// ```ignis
+///
+/// let values: Vector<u16> = Vector::new<u16>();
+/// let mean: Option<f64> = average(&values);  // NONE
+/// ```
+export function average(values: &Vector<u16>): Option<f64> {
+  let items: u16[] = values.toSlice();
+  if (values.length() == 0) {
+    return Option::NONE;
+  }
+  let mut total: f64 = 0.0;
+  let mut index: u64 = 0;
+  while (index < values.length()) {
+    total += items[index] as f64;
+    index += 1;
+  }
+  return Option::SOME(total / (values.length() as f64));
+}
+
+/// Adds up the elements of `values`; an empty vector gives `0`.
+///
+/// The result has the element type and uses ordinary `u32` arithmetic, so it
+/// follows that type's overflow behavior.
+///
+/// # Example
+///
+/// ```ignis
+///
+/// let mut values: Vector<u32> = Vector::new<u32>();
+/// values.push(1 as u32);
+/// values.push(1 as u32);
+/// let total: u32 = sum(&values);  // 2
+/// ```
+export function sum(values: &Vector<u32>): u32 {
+  let items: u32[] = values.toSlice();
+  let mut total: u32 = 0 as u32;
+  let mut index: u64 = 0;
+  while (index < values.length()) {
+    total += items[index];
+    index += 1;
+  }
+  return total;
+}
+
+/// Multiplies the elements of `values`; an empty vector gives `1`.
+///
+/// The result has the element type and uses ordinary `u32` arithmetic, so it
+/// follows that type's overflow behavior.
+///
+/// # Example
+///
+/// ```ignis
+///
+/// let mut values: Vector<u32> = Vector::new<u32>();
+/// values.push(1 as u32);
+/// let result: u32 = product(&values);  // 1
+/// ```
+export function product(values: &Vector<u32>): u32 {
+  let items: u32[] = values.toSlice();
+  let mut result: u32 = 1 as u32;
+  let mut index: u64 = 0;
+  while (index < values.length()) {
+    result *= items[index];
+    index += 1;
+  }
+  return result;
+}
+
+/// Returns the smallest element of `values`, or `Option::NONE` when it is empty.
+///
+/// # Example
+///
+/// ```ignis
+///
+/// let values: Vector<u32> = Vector::new<u32>();
+/// let smallest: Option<u32> = min(&values);  // NONE
+/// ```
+export function min(values: &Vector<u32>): Option<u32> {
+  let items: u32[] = values.toSlice();
+  if (values.length() == 0) {
+    return Option::NONE;
+  }
+  let mut best: u32 = items[0];
+  let mut index: u64 = 1;
+  while (index < values.length()) {
+    if (items[index] < best) {
+      best = items[index];
+    }
+    index += 1;
+  }
+  return Option::SOME(best);
+}
+
+/// Returns the largest element of `values`, or `Option::NONE` when it is empty.
+///
+/// # Example
+///
+/// ```ignis
+///
+/// let values: Vector<u32> = Vector::new<u32>();
+/// let largest: Option<u32> = max(&values);  // NONE
+/// ```
+export function max(values: &Vector<u32>): Option<u32> {
+  let items: u32[] = values.toSlice();
+  if (values.length() == 0) {
+    return Option::NONE;
+  }
+  let mut best: u32 = items[0];
+  let mut index: u64 = 1;
+  while (index < values.length()) {
+    if (items[index] > best) {
+      best = items[index];
+    }
+    index += 1;
+  }
+  return Option::SOME(best);
+}
+
+/// Returns the arithmetic mean of `values` as an `f64`, or `Option::NONE`
+/// when it is empty.
+///
+/// The elements are accumulated in an `f64`, so large `i64`/`u64` inputs
+/// cannot overflow; their sum is rounded to `f64` precision.
+///
+/// # Example
+///
+/// ```ignis
+///
+/// let values: Vector<u32> = Vector::new<u32>();
+/// let mean: Option<f64> = average(&values);  // NONE
+/// ```
+export function average(values: &Vector<u32>): Option<f64> {
+  let items: u32[] = values.toSlice();
+  if (values.length() == 0) {
+    return Option::NONE;
+  }
+  let mut total: f64 = 0.0;
+  let mut index: u64 = 0;
+  while (index < values.length()) {
+    total += items[index] as f64;
+    index += 1;
+  }
+  return Option::SOME(total / (values.length() as f64));
+}
+
+/// Adds up the elements of `values`; an empty vector gives `0`.
+///
+/// The result has the element type and uses ordinary `u64` arithmetic, so it
+/// follows that type's overflow behavior.
+///
+/// # Example
+///
+/// ```ignis
+///
+/// let mut values: Vector<u64> = Vector::new<u64>();
+/// values.push(1 as u64);
+/// values.push(1 as u64);
+/// let total: u64 = sum(&values);  // 2
+/// ```
+export function sum(values: &Vector<u64>): u64 {
+  let items: u64[] = values.toSlice();
+  let mut total: u64 = 0 as u64;
+  let mut index: u64 = 0;
+  while (index < values.length()) {
+    total += items[index];
+    index += 1;
+  }
+  return total;
+}
+
+/// Multiplies the elements of `values`; an empty vector gives `1`.
+///
+/// The result has the element type and uses ordinary `u64` arithmetic, so it
+/// follows that type's overflow behavior.
+///
+/// # Example
+///
+/// ```ignis
+///
+/// let mut values: Vector<u64> = Vector::new<u64>();
+/// values.push(1 as u64);
+/// let result: u64 = product(&values);  // 1
+/// ```
+export function product(values: &Vector<u64>): u64 {
+  let items: u64[] = values.toSlice();
+  let mut result: u64 = 1 as u64;
+  let mut index: u64 = 0;
+  while (index < values.length()) {
+    result *= items[index];
+    index += 1;
+  }
+  return result;
+}
+
+/// Returns the smallest element of `values`, or `Option::NONE` when it is empty.
+///
+/// # Example
+///
+/// ```ignis
+///
+/// let values: Vector<u64> = Vector::new<u64>();
+/// let smallest: Option<u64> = min(&values);  // NONE
+/// ```
+export function min(values: &Vector<u64>): Option<u64> {
+  let items: u64[] = values.toSlice();
+  if (values.length() == 0) {
+    return Option::NONE;
+  }
+  let mut best: u64 = items[0];
+  let mut index: u64 = 1;
+  while (index < values.length()) {
+    if (items[index] < best) {
+      best = items[index];
+    }
+    index += 1;
+  }
+  return Option::SOME(best);
+}
+
+/// Returns the largest element of `values`, or `Option::NONE` when it is empty.
+///
+/// # Example
+///
+/// ```ignis
+///
+/// let values: Vector<u64> = Vector::new<u64>();
+/// let largest: Option<u64> = max(&values);  // NONE
+/// ```
+export function max(values: &Vector<u64>): Option<u64> {
+  let items: u64[] = values.toSlice();
+  if (values.length() == 0) {
+    return Option::NONE;
+  }
+  let mut best: u64 = items[0];
+  let mut index: u64 = 1;
+  while (index < values.length()) {
+    if (items[index] > best) {
+      best = items[index];
+    }
+    index += 1;
+  }
+  return Option::SOME(best);
+}
+
+/// Returns the arithmetic mean of `values` as an `f64`, or `Option::NONE`
+/// when it is empty.
+///
+/// The elements are accumulated in an `f64`, so large `i64`/`u64` inputs
+/// cannot overflow; their sum is rounded to `f64` precision.
+///
+/// # Example
+///
+/// ```ignis
+///
+/// let values: Vector<u64> = Vector::new<u64>();
+/// let mean: Option<f64> = average(&values);  // NONE
+/// ```
+export function average(values: &Vector<u64>): Option<f64> {
+  let items: u64[] = values.toSlice();
+  if (values.length() == 0) {
+    return Option::NONE;
+  }
+  let mut total: f64 = 0.0;
+  let mut index: u64 = 0;
+  while (index < values.length()) {
+    total += items[index] as f64;
+    index += 1;
+  }
+  return Option::SOME(total / (values.length() as f64));
+}
+
+/// Adds up the elements of `values`; an empty vector gives `0`.
+///
+/// The result has the element type and uses ordinary `f32` arithmetic, so it
+/// follows that type's overflow behavior.
+///
+/// # Example
+///
+/// ```ignis
+///
+/// let mut values: Vector<f32> = Vector::new<f32>();
+/// values.push(1.0);
+/// values.push(1.0);
+/// let total: f32 = sum(&values);  // 2
+/// ```
+export function sum(values: &Vector<f32>): f32 {
+  let items: f32[] = values.toSlice();
+  let mut total: f32 = 0.0;
+  let mut index: u64 = 0;
+  while (index < values.length()) {
+    total += items[index];
+    index += 1;
+  }
+  return total;
+}
+
+/// Multiplies the elements of `values`; an empty vector gives `1`.
+///
+/// The result has the element type and uses ordinary `f32` arithmetic, so it
+/// follows that type's overflow behavior.
+///
+/// # Example
+///
+/// ```ignis
+///
+/// let mut values: Vector<f32> = Vector::new<f32>();
+/// values.push(1.0);
+/// let result: f32 = product(&values);  // 1
+/// ```
+export function product(values: &Vector<f32>): f32 {
+  let items: f32[] = values.toSlice();
+  let mut result: f32 = 1.0;
+  let mut index: u64 = 0;
+  while (index < values.length()) {
+    result *= items[index];
+    index += 1;
+  }
+  return result;
+}
+
+/// Returns the smallest element of `values`, or `Option::NONE` when it is empty.
+///
+/// # Example
+///
+/// ```ignis
+///
+/// let values: Vector<f32> = Vector::new<f32>();
+/// let smallest: Option<f32> = min(&values);  // NONE
+/// ```
+export function min(values: &Vector<f32>): Option<f32> {
+  let items: f32[] = values.toSlice();
+  if (values.length() == 0) {
+    return Option::NONE;
+  }
+  let mut best: f32 = items[0];
+  let mut index: u64 = 1;
+  while (index < values.length()) {
+    if (items[index] < best) {
+      best = items[index];
+    }
+    index += 1;
+  }
+  return Option::SOME(best);
+}
+
+/// Returns the largest element of `values`, or `Option::NONE` when it is empty.
+///
+/// # Example
+///
+/// ```ignis
+///
+/// let values: Vector<f32> = Vector::new<f32>();
+/// let largest: Option<f32> = max(&values);  // NONE
+/// ```
+export function max(values: &Vector<f32>): Option<f32> {
+  let items: f32[] = values.toSlice();
+  if (values.length() == 0) {
+    return Option::NONE;
+  }
+  let mut best: f32 = items[0];
+  let mut index: u64 = 1;
+  while (index < values.length()) {
+    if (items[index] > best) {
+      best = items[index];
+    }
+    index += 1;
+  }
+  return Option::SOME(best);
+}
+
+/// Returns the arithmetic mean of `values` as an `f64`, or `Option::NONE`
+/// when it is empty.
+///
+/// The elements are accumulated in an `f64`, so large `i64`/`u64` inputs
+/// cannot overflow; their sum is rounded to `f64` precision.
+///
+/// # Example
+///
+/// ```ignis
+///
+/// let values: Vector<f32> = Vector::new<f32>();
+/// let mean: Option<f64> = average(&values);  // NONE
+/// ```
+export function average(values: &Vector<f32>): Option<f64> {
+  let items: f32[] = values.toSlice();
+  if (values.length() == 0) {
+    return Option::NONE;
+  }
+  let mut total: f64 = 0.0;
+  let mut index: u64 = 0;
+  while (index < values.length()) {
+    total += items[index] as f64;
+    index += 1;
+  }
+  return Option::SOME(total / (values.length() as f64));
+}
+
+/// Adds up the elements of `values`; an empty vector gives `0`.
+///
+/// The result has the element type and uses ordinary `f64` arithmetic, so it
+/// follows that type's overflow behavior.
+///
+/// # Example
+///
+/// ```ignis
+///
+/// let mut values: Vector<f64> = Vector::new<f64>();
+/// values.push(1.0);
+/// values.push(1.0);
+/// let total: f64 = sum(&values);  // 2
+/// ```
+export function sum(values: &Vector<f64>): f64 {
+  let items: f64[] = values.toSlice();
+  let mut total: f64 = 0.0;
+  let mut index: u64 = 0;
+  while (index < values.length()) {
+    total += items[index];
+    index += 1;
+  }
+  return total;
+}
+
+/// Multiplies the elements of `values`; an empty vector gives `1`.
+///
+/// The result has the element type and uses ordinary `f64` arithmetic, so it
+/// follows that type's overflow behavior.
+///
+/// # Example
+///
+/// ```ignis
+///
+/// let mut values: Vector<f64> = Vector::new<f64>();
+/// values.push(1.0);
+/// let result: f64 = product(&values);  // 1
+/// ```
+export function product(values: &Vector<f64>): f64 {
+  let items: f64[] = values.toSlice();
+  let mut result: f64 = 1.0;
+  let mut index: u64 = 0;
+  while (index < values.length()) {
+    result *= items[index];
+    index += 1;
+  }
+  return result;
+}
+
+/// Returns the smallest element of `values`, or `Option::NONE` when it is empty.
+///
+/// # Example
+///
+/// ```ignis
+///
+/// let values: Vector<f64> = Vector::new<f64>();
+/// let smallest: Option<f64> = min(&values);  // NONE
+/// ```
+export function min(values: &Vector<f64>): Option<f64> {
+  let items: f64[] = values.toSlice();
+  if (values.length() == 0) {
+    return Option::NONE;
+  }
+  let mut best: f64 = items[0];
+  let mut index: u64 = 1;
+  while (index < values.length()) {
+    if (items[index] < best) {
+      best = items[index];
+    }
+    index += 1;
+  }
+  return Option::SOME(best);
+}
+
+/// Returns the largest element of `values`, or `Option::NONE` when it is empty.
+///
+/// # Example
+///
+/// ```ignis
+///
+/// let values: Vector<f64> = Vector::new<f64>();
+/// let largest: Option<f64> = max(&values);  // NONE
+/// ```
+export function max(values: &Vector<f64>): Option<f64> {
+  let items: f64[] = values.toSlice();
+  if (values.length() == 0) {
+    return Option::NONE;
+  }
+  let mut best: f64 = items[0];
+  let mut index: u64 = 1;
+  while (index < values.length()) {
+    if (items[index] > best) {
+      best = items[index];
+    }
+    index += 1;
+  }
+  return Option::SOME(best);
+}
+
+/// Returns the arithmetic mean of `values` as an `f64`, or `Option::NONE`
+/// when it is empty.
+///
+/// The elements are accumulated in an `f64`, so large `i64`/`u64` inputs
+/// cannot overflow; their sum is rounded to `f64` precision.
+///
+/// # Example
+///
+/// ```ignis
+///
+/// let values: Vector<f64> = Vector::new<f64>();
+/// let mean: Option<f64> = average(&values);  // NONE
+/// ```
+export function average(values: &Vector<f64>): Option<f64> {
+  let items: f64[] = values.toSlice();
+  if (values.length() == 0) {
+    return Option::NONE;
+  }
+  let mut total: f64 = 0.0;
+  let mut index: u64 = 0;
+  while (index < values.length()) {
+    total += items[index] as f64;
+    index += 1;
+  }
+  return Option::SOME(total / (values.length() as f64));
 }

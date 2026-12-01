@@ -1,3 +1,4 @@
+import Entry, HashMap from "std::collections";
 import Test from "std::test";
 
 @implements(Drop)
@@ -197,4 +198,238 @@ function takeDropsDiscardedElementsExactlyOnce(): void {
   }
 
   Test::assertEq<i32>(drops, 231);
+}
+
+@test
+function sumOfEmptyVectorIsZero(): void {
+  let ints: Vector<i32> = Vector::new<i32>();
+  let bytes: Vector<u8> = Vector::new<u8>();
+  let floats: Vector<f64> = Vector::new<f64>();
+
+  Test::assertEq<i32>(sum(&ints), 0);
+  Test::assertEq<u8>(sum(&bytes), 0 as u8);
+  Test::assert(sum(&floats) == 0.0);
+}
+
+@test
+function sumAddsElementsInTheElementType(): void {
+  let mut ints: Vector<i32> = Vector::new<i32>();
+  ints.push(-5);
+  ints.push(2);
+  ints.push(10);
+  Test::assertEq<i32>(sum(&ints), 7);
+
+  let mut longs: Vector<i64> = Vector::new<i64>();
+  longs.push(4000000000 as i64);
+  longs.push(-1 as i64);
+  Test::assertEq<i64>(sum(&longs), 3999999999 as i64);
+
+  let mut bytes: Vector<u8> = Vector::new<u8>();
+  bytes.push(100 as u8);
+  bytes.push(55 as u8);
+  Test::assertEq<u8>(sum(&bytes), 155 as u8);
+
+  let mut floats: Vector<f64> = Vector::new<f64>();
+  floats.push(1.5);
+  floats.push(-0.25);
+  Test::assert(sum(&floats) == 1.25);
+
+  let mut single: Vector<u64> = Vector::new<u64>();
+  single.push(9 as u64);
+  Test::assertEq<u64>(sum(&single), 9 as u64);
+}
+
+@test
+function productOfEmptyVectorIsOne(): void {
+  let ints: Vector<i32> = Vector::new<i32>();
+  let bytes: Vector<u8> = Vector::new<u8>();
+  let floats: Vector<f64> = Vector::new<f64>();
+
+  Test::assertEq<i32>(product(&ints), 1);
+  Test::assertEq<u8>(product(&bytes), 1 as u8);
+  Test::assert(product(&floats) == 1.0);
+}
+
+@test
+function productMultipliesElementsInTheElementType(): void {
+  let mut ints: Vector<i32> = Vector::new<i32>();
+  ints.push(-2);
+  ints.push(3);
+  ints.push(4);
+  Test::assertEq<i32>(product(&ints), -24);
+
+  let mut longs: Vector<i64> = Vector::new<i64>();
+  longs.push(100000 as i64);
+  longs.push(100000 as i64);
+  Test::assertEq<i64>(product(&longs), 10000000000 as i64);
+
+  let mut bytes: Vector<u8> = Vector::new<u8>();
+  bytes.push(6 as u8);
+  bytes.push(7 as u8);
+  Test::assertEq<u8>(product(&bytes), 42 as u8);
+
+  let mut floats: Vector<f64> = Vector::new<f64>();
+  floats.push(0.5);
+  floats.push(-8.0);
+  Test::assert(product(&floats) == -4.0);
+
+  let mut single: Vector<i8> = Vector::new<i8>();
+  single.push(-7 as i8);
+  Test::assertEq<i8>(product(&single), -7 as i8);
+}
+
+@test
+function minAndMaxOfEmptyVectorAreNone(): void {
+  let ints: Vector<i32> = Vector::new<i32>();
+  let bytes: Vector<u8> = Vector::new<u8>();
+  let floats: Vector<f64> = Vector::new<f64>();
+
+  Test::assert(min(&ints).isNone());
+  Test::assert(max(&ints).isNone());
+  Test::assert(min(&bytes).isNone());
+  Test::assert(max(&bytes).isNone());
+  Test::assert(min(&floats).isNone());
+  Test::assert(max(&floats).isNone());
+}
+
+@test
+function minAndMaxPickTheSmallestAndLargestElement(): void {
+  let mut ints: Vector<i32> = Vector::new<i32>();
+  ints.push(3);
+  ints.push(-9);
+  ints.push(12);
+  ints.push(0);
+  Test::assertEq<i32>(min(&ints).unwrap(), -9);
+  Test::assertEq<i32>(max(&ints).unwrap(), 12);
+
+  let mut longs: Vector<i64> = Vector::new<i64>();
+  longs.push(-4000000000 as i64);
+  longs.push(5000000000 as i64);
+  Test::assertEq<i64>(min(&longs).unwrap(), -4000000000 as i64);
+  Test::assertEq<i64>(max(&longs).unwrap(), 5000000000 as i64);
+
+  let mut bytes: Vector<u8> = Vector::new<u8>();
+  bytes.push(200 as u8);
+  bytes.push(3 as u8);
+  bytes.push(250 as u8);
+  Test::assertEq<u8>(min(&bytes).unwrap(), 3 as u8);
+  Test::assertEq<u8>(max(&bytes).unwrap(), 250 as u8);
+
+  let mut floats: Vector<f64> = Vector::new<f64>();
+  floats.push(-1.5);
+  floats.push(2.5);
+  floats.push(-7.25);
+  Test::assert(min(&floats).unwrap() == -7.25);
+  Test::assert(max(&floats).unwrap() == 2.5);
+
+  let mut single: Vector<i32> = Vector::new<i32>();
+  single.push(-4);
+  Test::assertEq<i32>(min(&single).unwrap(), -4);
+  Test::assertEq<i32>(max(&single).unwrap(), -4);
+}
+
+@test
+function averageOfEmptyVectorIsNone(): void {
+  let ints: Vector<i32> = Vector::new<i32>();
+  let floats: Vector<f64> = Vector::new<f64>();
+
+  Test::assert(average(&ints).isNone());
+  Test::assert(average(&floats).isNone());
+}
+
+@test
+function averageReturnsAnF64Mean(): void {
+  let mut ints: Vector<i32> = Vector::new<i32>();
+  ints.push(-1);
+  ints.push(2);
+  Test::assert(average(&ints).unwrap() == 0.5);
+
+  let mut bytes: Vector<u8> = Vector::new<u8>();
+  bytes.push(200 as u8);
+  bytes.push(250 as u8);
+  Test::assert(average(&bytes).unwrap() == 225.0);
+
+  let mut floats: Vector<f64> = Vector::new<f64>();
+  floats.push(1.0);
+  floats.push(2.0);
+  floats.push(4.5);
+  Test::assert(average(&floats).unwrap() == 7.5 / 3.0);
+
+  let mut single: Vector<i64> = Vector::new<i64>();
+  single.push(-3 as i64);
+  Test::assert(average(&single).unwrap() == -3.0);
+}
+
+@test
+function averageDoesNotOverflowWhileAccumulatingLargeIntegers(): void {
+  let mut longs: Vector<i64> = Vector::new<i64>();
+  longs.push(maxOf<i64>());
+  longs.push(maxOf<i64>());
+  Test::assert(average(&longs).unwrap() == (maxOf<i64>() as f64));
+
+  let mut unsigned: Vector<u64> = Vector::new<u64>();
+  unsigned.push(maxOf<u64>());
+  unsigned.push(maxOf<u64>());
+  Test::assert(average(&unsigned).unwrap() == (maxOf<u64>() as f64));
+}
+
+@test
+function sortedReturnsTheVectorOrdered(): void {
+  let mut values: Vector<i32> = Vector::new<i32>();
+  values.push(3);
+  values.push(-1);
+  values.push(2);
+
+  let ordered: Vector<i32> = values.sorted((a: &i32, b: &i32): i32 -> {
+    return *a - *b;
+  });
+
+  Test::assertEq<u64>(ordered.length(), 3);
+  Test::assertEq<i32>(*ordered.get(0).unwrap(), -1);
+  Test::assertEq<i32>(*ordered.get(1).unwrap(), 2);
+  Test::assertEq<i32>(*ordered.get(2).unwrap(), 3);
+}
+
+@test
+function sortedOfEmptyVectorIsEmpty(): void {
+  let values: Vector<i32> = Vector::new<i32>();
+
+  let ordered: Vector<i32> = values.sorted((a: &i32, b: &i32): i32 -> {
+    return *a - *b;
+  });
+
+  Test::assertEq<u64>(ordered.length(), 0);
+}
+
+@test
+function sortStillSortsInPlace(): void {
+  let mut values: Vector<i32> = Vector::new<i32>();
+  values.push(5);
+  values.push(1);
+  values.push(3);
+
+  values.sort((a: &i32, b: &i32): i32 -> {
+    return *a - *b;
+  });
+
+  Test::assertEq<i32>(*values.get(0).unwrap(), 1);
+  Test::assertEq<i32>(*values.get(1).unwrap(), 3);
+  Test::assertEq<i32>(*values.get(2).unwrap(), 5);
+}
+
+@test
+function sortedChainsIntoTakeAndFoldForTheTopThree(): void {
+  let mut values: HashMap<i32, i32> = HashMap::new<i32, i32>();
+  values.insert(1, 10);
+  values.insert(2, 50);
+  values.insert(3, 30);
+  values.insert(4, 20);
+  values.insert(5, 40);
+
+  let total: i32 = values.intoEntries()
+    .sorted((a: &Entry<i32, i32>, b: &Entry<i32, i32>): i32 -> { return b.value - a.value; })
+    .take(3)
+    .fold<i32>(0, (acc: i32, entry: &Entry<i32, i32>): i32 -> { return acc + entry.value; });
+
+  Test::assertEq<i32>(total, 120);
 }
