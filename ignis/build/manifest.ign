@@ -171,12 +171,17 @@ export record StdManifestModule {
   public path: String;
 }
 
-/// One C header a `[linking.<module>]` section names, which every hosted C
-/// unit includes.
+/// One C header a `[linking.<module>]` section names, which a hosted C unit
+/// includes when the build reaches `<module>`.
 export record StdManifestHeader {
   public name: String;
   /// `header_quoted = true`: included as `#include "name"`, not `<name>`.
   public quoted: boolean;
+  /// The `<module>` of the `[linking.<module>]` section that names it.
+  public module: String;
+  /// The source path `[modules]` registers for `module`, empty when the
+  /// section names no module (`ignis_rt`), whose header every unit includes.
+  public modulePath: String;
 }
 
 export record StdManifest {
@@ -690,6 +695,7 @@ function buildManifestReportUnknownKeyWarnings(
 function buildManifestFlushLinkingHeaders(
   names: &Vector<String>,
   quoted: boolean,
+  module: &String,
   out: &mut Vector<StdManifestHeader>
 ): void {
   let mut outRef: &mut Vector<StdManifestHeader> = out;
@@ -700,6 +706,8 @@ function buildManifestFlushLinkingHeaders(
       outRef.push(StdManifestHeader {
         name: name.clone(),
         quoted: quoted,
+        module: module.clone(),
+        modulePath: String::new(),
       });
     }
 
@@ -723,6 +731,7 @@ export function parseManifestHeaders(
   let mut inLinkingModule: boolean = false;
   let mut sectionNames: Vector<String> = Vector::new<String>();
   let mut sectionQuoted: boolean = false;
+  let mut sectionModule: String = String::new();
   let mut lineOffset: u64 = 0;
   let mut index: u64 = 0;
 
@@ -741,10 +750,15 @@ export function parseManifestHeaders(
     }
 
     if (let Option::SOME(sectionName) = buildManifestSectionName(&trimmed)) {
-      buildManifestFlushLinkingHeaders(&sectionNames, sectionQuoted, &mut headers);
+      buildManifestFlushLinkingHeaders(&sectionNames, sectionQuoted, &sectionModule, &mut headers);
       sectionNames = Vector::new<String>();
       sectionQuoted = false;
-      inLinkingModule = sectionName.startsWith("linking.") && buildManifestSplitSection(&sectionName).length() == 2;
+      let segments: Vector<String> = buildManifestSplitSection(&sectionName);
+      inLinkingModule = sectionName.startsWith("linking.") && segments.length() == 2;
+      sectionModule = match (segments.get(1)) {
+        Option::SOME(segment) -> segment.clone(),
+        Option::NONE -> String::new(),
+      };
       continue;
     }
 
@@ -798,8 +812,38 @@ export function parseManifestHeaders(
     }
   }
 
-  buildManifestFlushLinkingHeaders(&sectionNames, sectionQuoted, &mut headers);
+  buildManifestFlushLinkingHeaders(&sectionNames, sectionQuoted, &sectionModule, &mut headers);
   return Result::OK(headers);
+}
+
+/// Fills each header's `modulePath` from the `[modules]` table, which the
+/// header scan does not read.
+function buildManifestAttachHeaderModulePaths(
+  headers: &mut Vector<StdManifestHeader>,
+  modules: &Vector<StdManifestModule>
+): void {
+  let mut headersRef: &mut Vector<StdManifestHeader> = headers;
+  let mut headerIndex: u64 = 0;
+
+  while (headerIndex < headersRef.length()) {
+    let Option::SOME(header) = headersRef.getMut(headerIndex) else {
+      break;
+    };
+    let mut moduleIndex: u64 = 0;
+
+    while (moduleIndex < modules.length()) {
+      if (let Option::SOME(module) = modules.get(moduleIndex)) {
+        if (module.name.equals(&header.module)) {
+          header.modulePath = module.path.clone();
+          break;
+        }
+      }
+
+      moduleIndex += 1;
+    }
+
+    headerIndex += 1;
+  }
 }
 
 export namespace Manifest {
@@ -824,7 +868,7 @@ export namespace Manifest {
     let mut autoLoadModules: Vector<String> = Vector::new<String>();
     let mut compileOnlyModules: Vector<String> = Vector::new<String>();
     let unknownKeyWarnings: DiagnosticBag = checkUnknownManifestKeys(sourceMap, &source, manifestPath);
-    let headers: Vector<StdManifestHeader> = parseManifestHeaders(sourceMap, &source, manifestPath)!;
+    let mut headers: Vector<StdManifestHeader> = parseManifestHeaders(sourceMap, &source, manifestPath)!;
 
     let mut index: u64 = 0;
     while (index < lines.length()) {
@@ -887,6 +931,8 @@ export namespace Manifest {
     }
 
     buildManifestReportUnknownKeyWarnings(sourceMap, &unknownKeyWarnings, manifestPath, &source);
+
+    buildManifestAttachHeaderModulePaths(&mut headers, &modules);
 
     return Result::OK(StdManifest {
       path: manifestPath.clone(),
@@ -1284,4 +1330,8 @@ function manifestLoaderKeepsTheStdLinkingHeaders(): void {
 
   Test::assertEq<str>(sqlite3.name.toStr(), "sqlite3.h");
   Test::assert(!sqlite3.quoted);
+  Test::assertEq<str>(sqlite3.module.toStr(), "sqlite3");
+  Test::assertEq<str>(sqlite3.modulePath.toStr(), "sqlite3/mod.ign");
+  Test::assertEq<str>(runtime.module.toStr(), "ignis_rt");
+  Test::assertEq<str>(runtime.modulePath.toStr(), "");
 }

@@ -1108,7 +1108,13 @@ export function toolchainLinkLibrariesFor(
 /// module's own file or any file in the module's directory, so importing
 /// `std::sqlite3::statement` alone still pulls the library.
 function manifestLibraryInUse(entry: &StdManifestLib, usedStdPaths: &Vector<String>): boolean {
-  let directory: String = manifestModuleDirectory(&entry.path);
+  return manifestModuleInUse(&entry.path, usedStdPaths);
+}
+
+/// Whether the std module registered at `modulePath` is in use: a used path is
+/// the module's own file or any file in the module's directory.
+function manifestModuleInUse(modulePath: &String, usedStdPaths: &Vector<String>): boolean {
+  let directory: String = manifestModuleDirectory(modulePath);
   let separator: u8 = '/' as u8;
 
   let mut index: u64 = 0;
@@ -1118,7 +1124,7 @@ function manifestLibraryInUse(entry: &StdManifestLib, usedStdPaths: &Vector<Stri
       break;
     };
 
-    if (used.equals(&entry.path)) {
+    if (used.equals(modulePath)) {
       return true;
     }
 
@@ -2672,7 +2678,7 @@ export function compileDiscovered(
   hooks.projectRoot = discovery.root.toString();
   hooks.stdRoot = discovery.stdRoot.toString();
   hooks.exportStatics = exportAll;
-  hooks.linkHeaders = codegenLinkHeaders(&discovery.linkHeaders);
+  hooks.linkHeaders = codegenLinkHeaders(&discovery.linkHeaders, &usedStdModulePaths(&discovery));
 
   if (options.stdArchive) {
     hooks.foreignDefinitions = stdArchiveDefinitions(&mut defStore, &lirResult.program, &infos);
@@ -2771,13 +2777,23 @@ export function compileDiscovered(
   };
 }
 
-/// The std manifest's `[linking.*]` headers, which a hosted unit includes.
-function codegenLinkHeaders(headers: &Vector<StdManifestHeader>): Vector<CodegenC::LinkHeader> {
+/// The std manifest's `[linking.*]` headers a hosted unit includes: those of
+/// sections that name no `[modules]` entry, and those of the modules the build
+/// reaches, so a program that never reaches `std::sqlite3` does not need
+/// `sqlite3.h` installed.
+export function codegenLinkHeaders(
+  headers: &Vector<StdManifestHeader>,
+  usedStdPaths: &Vector<String>
+): Vector<CodegenC::LinkHeader> {
   let mut linkHeaders: Vector<CodegenC::LinkHeader> = Vector::new<CodegenC::LinkHeader>();
   let mut index: u64 = 0;
 
   while (index < headers.length()) {
-    if (let Option::SOME(header) = headers.get(index)) {
+    let Option::SOME(header) = headers.get(index) else {
+      break;
+    };
+
+    if (header.modulePath.length() == 0 || manifestModuleInUse(&header.modulePath, usedStdPaths)) {
       linkHeaders.push(CodegenC::LinkHeader {
         name: header.name.clone(),
         quoted: header.quoted,

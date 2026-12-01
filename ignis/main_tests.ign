@@ -10,6 +10,8 @@ import DiagnosticBag, SourceFile, SourceMap from "@compiler::diagnostics";
 import BuildOverrides, DiscoveryResult, Resolver from "./build/resolver";
 import BuildArtifacts from "./build/artifacts";
 import parseArguments from "./cli";
+import StdManifestHeader from "./build/manifest";
+import CodegenC from "./codegen/mod";
 
 import Format from "./format/api";
 import FormatterCliOverrides, FormatterConfig, FormatterConfigPaths from "./format/config";
@@ -18,6 +20,7 @@ import
   CompileOptions,
   CompileOutcome,
   CompiledProgram,
+  codegenLinkHeaders,
   compileDiscovered,
   comparePathComponents,
   compileOutcome,
@@ -837,6 +840,76 @@ function linkLibrariesAssertList(actual: &Vector<String>, expected: &Vector<Stri
     Test::assertEq<str>(actualLib.toStr(), expectedLib.toStr());
     index += 1;
   }
+}
+
+// ---------------------------------------------------------------------------
+// codegenLinkHeaders: a [linking.<module>] header reaches the C unit only when
+// the build reaches <module>; a section naming no module is always included.
+// ---------------------------------------------------------------------------
+
+function linkHeadersEntry(name: str, module: str, modulePath: str): StdManifestHeader {
+  return StdManifestHeader {
+    name: String::create(name),
+    quoted: false,
+    module: String::create(module),
+    modulePath: String::create(modulePath),
+  };
+}
+
+function linkHeadersManifest(): Vector<StdManifestHeader> {
+  let mut headers: Vector<StdManifestHeader> = Vector::new<StdManifestHeader>();
+  headers.push(linkHeadersEntry("runtime/ignis_rt.h", "ignis_rt", ""));
+  headers.push(linkHeadersEntry("math.h", "math", "math/mod.ign"));
+  headers.push(linkHeadersEntry("sqlite3.h", "sqlite3", "sqlite3/mod.ign"));
+  return headers;
+}
+
+function linkHeadersNames(usedPaths: &Vector<String>): Vector<String> {
+  let headers: Vector<StdManifestHeader> = linkHeadersManifest();
+  let linkHeaders: Vector<CodegenC::LinkHeader> = codegenLinkHeaders(&headers, usedPaths);
+  let mut names: Vector<String> = Vector::new<String>();
+  let mut index: u64 = 0;
+
+  while (index < linkHeaders.length()) {
+    if (let Option::SOME(header) = linkHeaders.get(index)) {
+      names.push(header.name.clone());
+    }
+
+    index += 1;
+  }
+
+  return names;
+}
+
+/// A program that only reaches `std::io` gets no `sqlite3.h`, only the
+/// sections naming no module.
+@test
+function linkHeadersSkipUnreachedSqlite(): void {
+  let mut used: Vector<String> = Vector::new<String>();
+  used.push(String::create("io/mod.ign"));
+  used.push(String::create("string/mod.ign"));
+
+  let mut expected: Vector<String> = Vector::new<String>();
+  expected.push(String::create("runtime/ignis_rt.h"));
+
+  let names: Vector<String> = linkHeadersNames(&used);
+  linkLibrariesAssertList(&names, &expected);
+}
+
+/// Reaching one file of the sqlite3 module directory includes its header.
+@test
+function linkHeadersKeepReachedSqlite(): void {
+  let mut used: Vector<String> = Vector::new<String>();
+  used.push(String::create("sqlite3/statement.ign"));
+  used.push(String::create("math/mod.ign"));
+
+  let mut expected: Vector<String> = Vector::new<String>();
+  expected.push(String::create("runtime/ignis_rt.h"));
+  expected.push(String::create("math.h"));
+  expected.push(String::create("sqlite3.h"));
+
+  let names: Vector<String> = linkHeadersNames(&used);
+  linkLibrariesAssertList(&names, &expected);
 }
 
 /// A hosted C build without manifest libraries links the two builtins.
