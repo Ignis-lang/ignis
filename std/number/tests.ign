@@ -1,0 +1,114 @@
+import Test from "std::test";
+
+function numberDescribe(error: ParseError): String {
+  return match (error) {
+    ParseError::EMPTY -> String::create("EMPTY"),
+    ParseError::INVALID_CHARACTER(offset) -> `INVALID_CHARACTER(${offset})`,
+    ParseError::OUT_OF_RANGE -> String::create("OUT_OF_RANGE"),
+  };
+}
+
+function numberOutcome<T>(result: Result<T, ParseError>): String {
+  return match (result) {
+    Result::OK(_) -> String::create("OK"),
+    Result::ERROR(error) -> numberDescribe(error),
+  };
+}
+
+function numberAssertError<T>(result: Result<T, ParseError>, expected: str): void {
+  let outcome: String = numberOutcome<T>(result);
+
+  Test::assertEq<str>(outcome.toStr(), expected);
+}
+
+@test
+function parsesTheLimitsOfEverySignedType(): void {
+  Test::assertEq<i8>(Number::parse<i8>("-128").unwrap(), minOf<i8>());
+  Test::assertEq<i8>(Number::parse<i8>("+127").unwrap(), 127);
+  Test::assertEq<i16>(Number::parse<i16>("-32768").unwrap(), minOf<i16>());
+  Test::assertEq<i16>(Number::parse<i16>("32767").unwrap(), 32767);
+  Test::assertEq<i32>(Number::parse<i32>("-2147483648").unwrap(), minOf<i32>());
+  Test::assertEq<i32>(Number::parse<i32>("2147483647").unwrap(), 2147483647);
+  Test::assertEq<i64>(Number::parse<i64>("-9223372036854775808").unwrap(), minOf<i64>());
+  Test::assertEq<i64>(Number::parse<i64>("9223372036854775807").unwrap(), maxOf<i64>());
+}
+
+@test
+function parsesTheLimitsOfEveryUnsignedType(): void {
+  Test::assertEq<u8>(Number::parse<u8>("255").unwrap(), 255);
+  Test::assertEq<u16>(Number::parse<u16>("65535").unwrap(), 65535);
+  Test::assertEq<u32>(Number::parse<u32>("4294967295").unwrap(), 4294967295);
+  Test::assertEq<u64>(Number::parse<u64>("18446744073709551615").unwrap(), maxOf<u64>());
+  Test::assertEq<u64>(Number::parse<u64>("+0").unwrap(), 0);
+}
+
+@test
+function reportsValuesOutsideTheTargetRange(): void {
+  numberAssertError<i8>(Number::parse<i8>("128"), "OUT_OF_RANGE");
+  numberAssertError<i8>(Number::parse<i8>("-129"), "OUT_OF_RANGE");
+  numberAssertError<u8>(Number::parse<u8>("256"), "OUT_OF_RANGE");
+  numberAssertError<i32>(Number::parse<i32>("2147483648"), "OUT_OF_RANGE");
+  numberAssertError<u64>(Number::parse<u64>("18446744073709551616"), "OUT_OF_RANGE");
+}
+
+@test
+function reportsEmptyTextAndTheFirstInvalidCharacter(): void {
+  numberAssertError<i32>(Number::parse<i32>(""), "EMPTY");
+  numberAssertError<i32>(Number::parse<i32>("12a"), "INVALID_CHARACTER(2)");
+  numberAssertError<i32>(Number::parse<i32>(" 1"), "INVALID_CHARACTER(0)");
+  numberAssertError<i32>(Number::parse<i32>("1\r"), "INVALID_CHARACTER(1)");
+  numberAssertError<i32>(Number::parse<i32>("-"), "INVALID_CHARACTER(1)");
+  numberAssertError<u8>(Number::parse<u8>("-1"), "INVALID_CHARACTER(0)");
+  numberAssertError<u8>(Number::parse<u8>("-0"), "INVALID_CHARACTER(0)");
+  numberAssertError<u8>(Number::parse<u8>("300x"), "INVALID_CHARACTER(3)");
+}
+
+@test
+function parsesFloatingPointNumbers(): void {
+  Test::assert(Number::parse<f64>("1.5e3").unwrap() == 1500.0);
+  Test::assert(Number::parse<f64>("-0.25").unwrap() == -0.25);
+  Test::assert(Number::parse<f32>("3.5").unwrap() == 3.5 as f32);
+  Test::assert(Number::parse<f64>("1e-400").unwrap() == 0.0);
+}
+
+@test
+function reportsInvalidFloatingPointText(): void {
+  numberAssertError<f64>(Number::parse<f64>(""), "EMPTY");
+  numberAssertError<f64>(Number::parse<f64>(".5"), "INVALID_CHARACTER(0)");
+  numberAssertError<f64>(Number::parse<f64>("1."), "INVALID_CHARACTER(2)");
+  numberAssertError<f64>(Number::parse<f64>("1e"), "INVALID_CHARACTER(2)");
+  numberAssertError<f64>(Number::parse<f64>("1.5x"), "INVALID_CHARACTER(3)");
+  numberAssertError<f64>(Number::parse<f64>("inf"), "INVALID_CHARACTER(0)");
+  numberAssertError<f64>(Number::parse<f64>("1e999"), "OUT_OF_RANGE");
+  numberAssertError<f32>(Number::parse<f32>("1e39"), "OUT_OF_RANGE");
+}
+
+@test
+function parsesADigitCharacterAsItsValue(): void {
+  Test::assertEq<i32>(Number::parse<i32>('7').unwrap(), 7);
+  Test::assertEq<u8>(Number::parse<u8>('0').unwrap(), 0);
+  Test::assert(Number::parse<f64>('9').unwrap() == 9.0);
+  numberAssertError<i32>(Number::parse<i32>('a'), "INVALID_CHARACTER(0)");
+  numberAssertError<i32>(Number::parse<i32>('-'), "INVALID_CHARACTER(1)");
+}
+
+@test
+function parsesThroughTheTypeAndThroughString(): void {
+  let line: String = String::create("538");
+  let invalid: String = String::create("53x");
+
+  Test::assertEq<i32>(i32::parse("42").unwrap(), 42);
+  Test::assertEq<i32>(line.parse<i32>().unwrap(), 538);
+  Test::assertEq<u16>(line.parse<u16>().unwrap(), 538);
+  numberAssertError<u8>(line.parse<u8>(), "OUT_OF_RANGE");
+  numberAssertError<i32>(invalid.parse<i32>(), "INVALID_CHARACTER(2)");
+}
+
+function numberParseGeneric<T: Parse>(text: str): Result<T, ParseError> {
+  return T::parse(text);
+}
+
+@test
+function satisfiesAParseBound(): void {
+  Test::assertEq<i64>(numberParseGeneric<i64>("-5").unwrap(), -5);
+}

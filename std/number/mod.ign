@@ -53,6 +53,35 @@ import Math from "std::math";
 /// The namespace currently provides absolute-value overloads that avoid signed
 /// overflow for minimum integer values by returning unsigned magnitudes.
 export namespace Number {
+  /// Parses all of `text` as a `T`.
+  ///
+  /// # Example
+  ///
+  /// ```ignis
+  ///
+  /// let value: Result<i32, ParseError> = Number::parse<i32>("538");  // OK(538)
+  /// let wrong: Result<u8, ParseError> = Number::parse<u8>("300");    // ERROR(OUT_OF_RANGE)
+  /// ```
+  function parse<T: Parse>(text: str): Result<T, ParseError> {
+    return T::parse(text);
+  }
+
+  /// Parses a single character as a `T`: `'7'` is the number 7, not its
+  /// character code.
+  ///
+  /// # Example
+  ///
+  /// ```ignis
+  ///
+  /// let digit: Result<i32, ParseError> = Number::parse<i32>('7');  // OK(7)
+  /// ```
+  function parse<T: Parse>(digit: char): Result<T, ParseError> {
+    let mut text: String = String::new();
+    text.pushChar(digit);
+
+    return T::parse(text.toStr());
+  }
+
   /// Returns the absolute value of an `i8` as `u8`.
   ///
   /// # Example
@@ -267,5 +296,326 @@ export namespace Float {
   @extension(f64)
   function ceil(value: f64): f64 {
     return Math::ceil(value);
+  }
+}
+
+extern __number_libc {
+  /// C `strtod`; converts the longest decimal prefix of `text` to a double.
+  function strtod(text: *u8, end: *mut *mut u8): f64;
+}
+
+/// Why `Parse::parse` rejected a text.
+export enum ParseError {
+  /// The text is empty.
+  EMPTY,
+
+  /// The byte offset where the text stops matching the number's grammar. It
+  /// equals the text's length when the text ends too early, as in `"-"` or
+  /// `"1e"`.
+  INVALID_CHARACTER(u64),
+
+  /// The text is a well-formed number that the target type cannot hold.
+  OUT_OF_RANGE,
+}
+
+/// A type that can be read from its decimal text.
+///
+/// The standard library implements it for every integer type and for `f32`
+/// and `f64`; `Number::parse<T>` and `String::parse<T>` call it.
+export trait Parse {
+  /// Parses all of `text` as a `Self`, or reports why it cannot.
+  static parse(text: str): Result<Self, ParseError>;
+}
+
+/// The largest finite `f32`, as an `f64`.
+const NUMBER_F32_MAX: f64 = 340282346638528859811704183484516925440.0;
+
+function numberIsDigit(byte: u8): boolean {
+  return byte >= '0' as u8 && byte <= '9' as u8;
+}
+
+/// The index just past a run of decimal digits starting at `start`.
+function numberDigitsEnd(bytes: u8[], start: u64): u64 {
+  let mut index: u64 = start;
+
+  while (index < bytes.length() && numberIsDigit(bytes[index])) {
+    index += 1;
+  }
+
+  return index;
+}
+
+/// A strict decimal integer split into its sign and magnitude.
+record NumberMagnitude {
+  public negative: boolean;
+  public magnitude: u64;
+}
+
+/// Reads `[+-]?[0-9]+` covering all of `text`, without `-` unless
+/// `allowMinus`. The magnitude may not exceed `positiveLimit`, or
+/// `negativeLimit` after a `-`. A malformed text is reported before a value
+/// out of range.
+function numberParseMagnitude(
+  text: str,
+  allowMinus: boolean,
+  positiveLimit: u64,
+  negativeLimit: u64
+): Result<NumberMagnitude, ParseError> {
+  let bytes: u8[] = text.asBytes();
+  let length: u64 = bytes.length();
+
+  if (length == 0) {
+    return Result::ERROR(ParseError::EMPTY);
+  }
+
+  let mut index: u64 = 0;
+  let mut negative: boolean = false;
+
+  if (bytes[0] == '+' as u8) {
+    index = 1;
+  } else if (bytes[0] == '-' as u8) {
+    if (!allowMinus) {
+      return Result::ERROR(ParseError::INVALID_CHARACTER(0));
+    }
+
+    negative = true;
+    index = 1;
+  }
+
+  let digitsEnd: u64 = numberDigitsEnd(bytes, index);
+
+  if (digitsEnd == index || digitsEnd != length) {
+    return Result::ERROR(ParseError::INVALID_CHARACTER(digitsEnd));
+  }
+
+  let limit: u64 = negative ? negativeLimit : positiveLimit;
+  let mut magnitude: u64 = 0;
+
+  while (index < length) {
+    let digit: u64 = (bytes[index] - '0' as u8) as u64;
+
+    if (magnitude > (limit - digit) / 10) {
+      return Result::ERROR(ParseError::OUT_OF_RANGE);
+    }
+
+    magnitude = magnitude * 10 + digit;
+    index += 1;
+  }
+
+  return Result::OK(NumberMagnitude { negative: negative, magnitude: magnitude });
+}
+
+/// Strict signed parse whose range is `-(maximum + 1)..=maximum`.
+function numberParseSigned(text: str, maximum: u64): Result<i64, ParseError> {
+  let parsed: NumberMagnitude = match (numberParseMagnitude(text, true, maximum, maximum + 1)) {
+    Result::OK(value) -> value,
+    Result::ERROR(error) -> {
+      return Result::ERROR(error);
+    },
+  };
+
+  if (!parsed.negative) {
+    return Result::OK(parsed.magnitude as i64);
+  }
+
+  // The magnitude of the minimum does not fit the signed type, so negate one less.
+  if (parsed.magnitude == maximum + 1) {
+    return Result::OK(-((parsed.magnitude - 1) as i64) - 1);
+  }
+
+  return Result::OK(-(parsed.magnitude as i64));
+}
+
+/// Strict unsigned parse whose range is `0..=maximum`.
+function numberParseUnsigned(text: str, maximum: u64): Result<u64, ParseError> {
+  return match (numberParseMagnitude(text, false, maximum, 0)) {
+    Result::OK(parsed) -> Result::OK(parsed.magnitude),
+    Result::ERROR(error) -> Result::ERROR(error),
+  };
+}
+
+/// The offset where `bytes` stops matching
+/// `[+-]?[0-9]+(\.[0-9]+)?([eE][+-]?[0-9]+)?`, or `NONE` when all of it does.
+function numberFloatSyntaxError(bytes: u8[]): Option<u64> {
+  let length: u64 = bytes.length();
+  let mut index: u64 = 0;
+
+  if (length > 0 && (bytes[0] == '+' as u8 || bytes[0] == '-' as u8)) {
+    index = 1;
+  }
+
+  let integerEnd: u64 = numberDigitsEnd(bytes, index);
+
+  if (integerEnd == index) {
+    return Option::SOME(index);
+  }
+
+  index = integerEnd;
+
+  if (index < length && bytes[index] == '.' as u8) {
+    let fractionEnd: u64 = numberDigitsEnd(bytes, index + 1);
+
+    if (fractionEnd == index + 1) {
+      return Option::SOME(index + 1);
+    }
+
+    index = fractionEnd;
+  }
+
+  if (index < length && (bytes[index] == 'e' as u8 || bytes[index] == 'E' as u8)) {
+    index += 1;
+
+    if (index < length && (bytes[index] == '+' as u8 || bytes[index] == '-' as u8)) {
+      index += 1;
+    }
+
+    let exponentEnd: u64 = numberDigitsEnd(bytes, index);
+
+    if (exponentEnd == index) {
+      return Option::SOME(index);
+    }
+
+    index = exponentEnd;
+  }
+
+  if (index != length) {
+    return Option::SOME(index);
+  }
+
+  return Option::NONE;
+}
+
+/// Strict decimal floating-point parse, rounded by C `strtod`. A value too
+/// large for `f64` is out of range; one too small rounds toward zero.
+function numberParseFloat(text: str): Result<f64, ParseError> {
+  let bytes: u8[] = text.asBytes();
+
+  if (bytes.length() == 0) {
+    return Result::ERROR(ParseError::EMPTY);
+  }
+
+  if (let Option::SOME(offset) = numberFloatSyntaxError(bytes)) {
+    return Result::ERROR(ParseError::INVALID_CHARACTER(offset));
+  }
+
+  let value: f64 = __number_libc::strtod(text as *u8, null);
+  let difference: f64 = value - value;
+
+  // Only an infinity makes `value - value` a NaN, which is unequal to itself.
+  if (difference != difference) {
+    return Result::ERROR(ParseError::OUT_OF_RANGE);
+  }
+
+  return Result::OK(value);
+}
+
+@implements(Parse)
+extension i8 {
+  /// Parses `[+-]?[0-9]+` in `-128..=127`.
+  static parse(text: str): Result<i8, ParseError> {
+    return match (numberParseSigned(text, 127)) {
+      Result::OK(value) -> Result::OK(value as i8),
+      Result::ERROR(error) -> Result::ERROR(error),
+    };
+  }
+}
+
+@implements(Parse)
+extension i16 {
+  /// Parses `[+-]?[0-9]+` in `-32768..=32767`.
+  static parse(text: str): Result<i16, ParseError> {
+    return match (numberParseSigned(text, 32767)) {
+      Result::OK(value) -> Result::OK(value as i16),
+      Result::ERROR(error) -> Result::ERROR(error),
+    };
+  }
+}
+
+@implements(Parse)
+extension i32 {
+  /// Parses `[+-]?[0-9]+` in `-2147483648..=2147483647`.
+  static parse(text: str): Result<i32, ParseError> {
+    return match (numberParseSigned(text, 2147483647)) {
+      Result::OK(value) -> Result::OK(value as i32),
+      Result::ERROR(error) -> Result::ERROR(error),
+    };
+  }
+}
+
+@implements(Parse)
+extension i64 {
+  /// Parses `[+-]?[0-9]+` in the range of `i64`.
+  static parse(text: str): Result<i64, ParseError> {
+    return numberParseSigned(text, maxOf<i64>() as u64);
+  }
+}
+
+@implements(Parse)
+extension u8 {
+  /// Parses `+?[0-9]+` in `0..=255`; a `-`, even in `-0`, is invalid.
+  static parse(text: str): Result<u8, ParseError> {
+    return match (numberParseUnsigned(text, 255)) {
+      Result::OK(value) -> Result::OK(value as u8),
+      Result::ERROR(error) -> Result::ERROR(error),
+    };
+  }
+}
+
+@implements(Parse)
+extension u16 {
+  /// Parses `+?[0-9]+` in `0..=65535`; a `-`, even in `-0`, is invalid.
+  static parse(text: str): Result<u16, ParseError> {
+    return match (numberParseUnsigned(text, 65535)) {
+      Result::OK(value) -> Result::OK(value as u16),
+      Result::ERROR(error) -> Result::ERROR(error),
+    };
+  }
+}
+
+@implements(Parse)
+extension u32 {
+  /// Parses `+?[0-9]+` in `0..=4294967295`; a `-`, even in `-0`, is invalid.
+  static parse(text: str): Result<u32, ParseError> {
+    return match (numberParseUnsigned(text, 4294967295)) {
+      Result::OK(value) -> Result::OK(value as u32),
+      Result::ERROR(error) -> Result::ERROR(error),
+    };
+  }
+}
+
+@implements(Parse)
+extension u64 {
+  /// Parses `+?[0-9]+` in the range of `u64`; a `-`, even in `-0`, is invalid.
+  static parse(text: str): Result<u64, ParseError> {
+    return numberParseUnsigned(text, maxOf<u64>());
+  }
+}
+
+@implements(Parse)
+extension f32 {
+  /// Parses `[+-]?[0-9]+(\.[0-9]+)?([eE][+-]?[0-9]+)?`. A value beyond the
+  /// largest finite `f32` is out of range.
+  static parse(text: str): Result<f32, ParseError> {
+    let value: f64 = match (numberParseFloat(text)) {
+      Result::OK(parsed) -> parsed,
+      Result::ERROR(error) -> {
+        return Result::ERROR(error);
+      },
+    };
+
+    if (value > NUMBER_F32_MAX || value < -NUMBER_F32_MAX) {
+      return Result::ERROR(ParseError::OUT_OF_RANGE);
+    }
+
+    return Result::OK(value as f32);
+  }
+}
+
+@implements(Parse)
+extension f64 {
+  /// Parses `[+-]?[0-9]+(\.[0-9]+)?([eE][+-]?[0-9]+)?`. Both sides of a `.`
+  /// need digits, so `.5` and `1.` are invalid, as are `inf` and `nan`.
+  static parse(text: str): Result<f64, ParseError> {
+    return numberParseFloat(text);
   }
 }
