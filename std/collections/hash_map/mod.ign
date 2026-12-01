@@ -107,11 +107,24 @@
 //! Tombstones do not hold logical values anymore; they only preserve probing
 //! structure until the next rehash.
 //!
+//! ## Entry Access
+//!
+//! | Method               | Receiver      | Description                                          |
+//! |----------------------|---------------|------------------------------------------------------|
+//! | `getOrInsert`        | `&mut self`   | `&mut V` for a key, inserting a default when absent  |
+//! | `forEach`            | `&self`       | Visits every `(&K, &V)` pair                         |
+//! | `intoEntries`        | `self`        | Moves every pair into a `Vector<Entry<K, V>>`        |
+//!
+//! `forEach` and `intoEntries` visit buckets in bucket order. That
+//! order depends on the hashes and the capacity, is unspecified, and may change
+//! when the map grows; sort the result when a specific order is needed.
+//!
 //! ## Complexity
 //!
 //! Average-case complexity:
 //!
 //! - `insert`  -> `O(1)`
+//! - `getOrInsert` -> `O(1)`
 //! - `get`     -> `O(1)`
 //! - `remove`  -> `O(1)`
 //! - `reserve` -> `O(n)` when rehashing occurs
@@ -185,6 +198,25 @@ function __hashMapStorageBytes<T>(count: u64): u64 {
 
   let elementSize: u64 = @sizeOf<T>();
   return elementSize == 0 ? 1 : count * elementSize;
+}
+
+/// A key/value pair taken out of a `HashMap`.
+///
+/// Produced by `HashMap::intoEntries`.
+///
+/// # Example
+///
+/// ```ignis
+/// import Entry, HashMap from "std::collections";
+///
+/// let mut map: HashMap<i32, i32> = HashMap::new<i32, i32>();
+/// map.insert(1, 10);
+/// let pairs: Vector<Entry<i32, i32>> = map.intoEntries();
+/// let first: i32 = pairs.get(0).unwrap().value;
+/// ```
+export record Entry<@owns K, @owns V> {
+  public key: K;
+  public value: V;
 }
 
 /// Deterministic open-addressed map from `K` to `V`.
@@ -584,6 +616,121 @@ export record HashMap<@owns K: Hash & Eq, @owns V> {
     return Option::NONE;
   }
 
+  /// Returns a mutable reference to the value for `key`, inserting `default`
+  /// first when `key` is absent.
+  ///
+  /// When the key is present, `key` and `default` are dropped and the stored
+  /// value is returned untouched. The reference is invalidated by any other
+  /// mutation of the map.
+  ///
+  /// # Example
+  ///
+  /// ```ignis
+  /// import HashMap from "std::collections";
+  ///
+  /// let mut counts: HashMap<i32, i32> = HashMap::new<i32, i32>();
+  /// let count: &mut i32 = counts.getOrInsert(7, 0);
+  /// count += 1;
+  /// ```
+  public getOrInsert(&mut self, key: K, default: V): &mut V {
+    if (let Option::SOME(found) = self.findSlot(&key)) {
+      return &mut self.values[found];
+    }
+
+    self.reserve(1);
+
+    let mut hasher: Hasher = Hasher::new();
+    let keyRef: &K = &key;
+    @hash<K>(keyRef, (&mut hasher) as &mut Hasher);
+    let hash: u64 = hasher.finish();
+
+    // The key is known to be absent, so the first bucket that is not occupied
+    // (empty or tombstone) is a valid home for it.
+    let mut slot: u64 = hash % self.capacity;
+    while (self.states[slot] == OCCUPIED_STATE) {
+      slot = (slot + 1) % self.capacity;
+    }
+
+    if (self.states[slot] == TOMBSTONE_STATE) {
+      self.tombstones -= 1;
+    }
+
+    self.states[slot] = OCCUPIED_STATE;
+    self.hashes[slot] = hash;
+    self.keys[slot] = key;
+    self.values[slot] = default;
+    self.length += 1;
+
+    return &mut self.values[slot];
+  }
+
+  /// Calls `f` with a reference to every key and value, in bucket order.
+  ///
+  /// The order is unspecified and may change when the map grows.
+  ///
+  /// # Example
+  ///
+  /// ```ignis
+  /// import HashMap from "std::collections";
+  ///
+  /// let mut map: HashMap<i32, i32> = HashMap::new<i32, i32>();
+  /// map.insert(1, 10);
+  /// map.insert(2, 20);
+  ///
+  /// let mut total: i32 = 0;
+  /// map.forEach((key: &i32, value: &i32): void -> {
+  ///   total += *value;
+  /// });
+  /// ```
+  public forEach(&self, @noescape f: (&K, &V) -> void): void {
+    let mut index: u64 = 0;
+    while (index < self.capacity) {
+      if (self.states[index] == OCCUPIED_STATE) {
+        f((&self.keys[index]) as &K, (&self.values[index]) as &V);
+      }
+
+      index += 1;
+    }
+  }
+
+  /// Consumes the map and returns every key/value pair, in bucket order.
+  ///
+  /// Keys and values are moved, not copied, so this works for any `K` and `V`
+  /// and each is dropped exactly once, by whoever owns the returned vector.
+  /// The order is unspecified and may change when the map grows.
+  ///
+  /// # Example
+  ///
+  /// ```ignis
+  /// import Entry, HashMap from "std::collections";
+  ///
+  /// let mut map: HashMap<i32, i32> = HashMap::new<i32, i32>();
+  /// map.insert(1, 10);
+  /// map.insert(2, 20);
+  ///
+  /// let mut pairs: Vector<Entry<i32, i32>> = map.intoEntries();
+  /// pairs.sort((a: &Entry<i32, i32>, b: &Entry<i32, i32>): i32 -> { return a.key - b.key; });
+  /// ```
+  public intoEntries(self): Vector<Entry<K, V>> {
+    let mut map: HashMap<K, V> = self;
+    let mut result: Vector<Entry<K, V>> = Vector::new<Entry<K, V>>(map.length);
+
+    let mut index: u64 = 0;
+    while (index < map.capacity) {
+      if (map.states[index] == OCCUPIED_STATE) {
+        result.push(Entry { key: map.keys[index], value: map.values[index] });
+
+        // The pair now lives in `result`; the bucket must not drop it again.
+        map.states[index] = EMPTY_STATE;
+      }
+
+      index += 1;
+    }
+
+    map.length = 0;
+    return result;
+  }
+
   /// Ensures enough buckets exist to insert `additional` more entries without
   /// violating the current load-factor policy.
   ///
@@ -733,6 +880,38 @@ export record HashMap<@owns K: Hash & Eq, @owns V> {
     self.length = preservedLength;
     self.capacity = newCapacity;
     self.tombstones = 0;
+  }
+
+  /// Returns the bucket holding `key`, if present.
+  private findSlot(&self, key: &K): Option<u64> {
+    if (self.capacity == 0) {
+      return Option::NONE;
+    }
+
+    let mut hasher: Hasher = Hasher::new();
+    @hash<K>(key, (&mut hasher) as &mut Hasher);
+    let hash: u64 = hasher.finish();
+
+    let mut slot: u64 = hash % self.capacity;
+    let mut steps: u64 = 0;
+
+    while (steps < self.capacity) {
+      let state: u8 = self.states[slot];
+      if (state == EMPTY_STATE) {
+        return Option::NONE;
+      }
+
+      if (state == OCCUPIED_STATE) {
+        if (self.hashes[slot] == hash && @eq<K>((&self.keys[slot]) as &K, key)) {
+          return Option::SOME(slot);
+        }
+      }
+
+      slot = (slot + 1) % self.capacity;
+      steps += 1;
+    }
+
+    return Option::NONE;
   }
 
   /// Releases raw storage buffers and resets logical counters.

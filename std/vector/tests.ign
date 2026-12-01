@@ -138,3 +138,63 @@ function nestedVectorElementsSurviveMonomorphization(): void {
 
   Test::assertEq<i32>(*value, 5);
 }
+
+function numbersUpTo(count: i32): Vector<i32> {
+  let mut values: Vector<i32> = Vector::new<i32>();
+  let mut next: i32 = 0;
+  while (next < count) {
+    values.push(next);
+    next += 1;
+  }
+  return values;
+}
+
+@test
+function takeKeepsFirstElementsWhenCountIsBelowLength(): void {
+  let values: Vector<i32> = numbersUpTo(5).take(2);
+
+  Test::assertEq<u64>(values.length(), 2);
+  Test::assertEq<i32>(*values.get(0).unwrap(), 0);
+  Test::assertEq<i32>(*values.get(1).unwrap(), 1);
+}
+
+@test
+function takeReturnsAllElementsWhenCountEqualsLength(): void {
+  let values: Vector<i32> = numbersUpTo(3).take(3);
+
+  Test::assertEq<u64>(values.length(), 3);
+  Test::assertEq<i32>(*values.get(2).unwrap(), 2);
+}
+
+@test
+function takeReturnsAllElementsWhenCountExceedsLength(): void {
+  let values: Vector<i32> = numbersUpTo(3).take(10);
+
+  Test::assertEq<u64>(values.length(), 3);
+  Test::assertEq<i32>(*values.get(2).unwrap(), 2);
+}
+
+@test
+function takeZeroReturnsEmptyVector(): void {
+  let values: Vector<i32> = numbersUpTo(3).take(0);
+
+  Test::assertEq<u64>(values.length(), 0);
+  Test::assert(values.isEmpty());
+}
+
+@test
+function takeDropsDiscardedElementsExactlyOnce(): void {
+  let mut drops: i32 = 0;
+  {
+    let mut values: Vector<Tracker> = Vector::new<Tracker>();
+    values.push(Tracker { counter: (&mut drops) as *mut i32, marker: 1 });
+    values.push(Tracker { counter: (&mut drops) as *mut i32, marker: 2 });
+    values.push(Tracker { counter: (&mut drops) as *mut i32, marker: 3 });
+
+    let kept: Vector<Tracker> = values.take(1);
+    Test::assertEq<i32>(drops, 23);
+    Test::assertEq<u64>(kept.length(), 1);
+  }
+
+  Test::assertEq<i32>(drops, 231);
+}

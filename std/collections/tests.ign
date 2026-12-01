@@ -1,4 +1,4 @@
-import Eq, Hash, HashMap, HashSet from "std::collections";
+import Entry, Eq, Hash, HashMap, HashSet from "std::collections";
 import HashSetMarker from "std::collections::hash_set";
 import Hasher from "std::hash";
 import Test from "std::test";
@@ -263,4 +263,215 @@ function hashSetNewWithCapacityStartsEmptyAndPreservesCapacity(): void {
 
   Test::assertEq<u64>(set.length(), 0);
   Test::assert(set.capacity() >= 16);
+}
+
+@test
+function getOrInsertInsertsDefaultForAbsentKeyAndReturnsExistingForPresentKey(): void {
+  let mut values: HashMap<i32, i32> = HashMap::new<i32, i32>();
+
+  let first: &mut i32 = values.getOrInsert(5, 100);
+  Test::assertEq<i32>(*first, 100);
+  Test::assertEq<u64>(values.length(), 1);
+
+  let second: &mut i32 = values.getOrInsert(5, 999);
+  Test::assertEq<i32>(*second, 100);
+  Test::assertEq<u64>(values.length(), 1);
+}
+
+@test
+function getOrInsertCountsThroughReturnedMutableReference(): void {
+  let mut input: Vector<i32> = Vector::new<i32>();
+  input.push(1);
+  input.push(2);
+  input.push(1);
+  input.push(1);
+  input.push(2);
+  input.push(3);
+
+  let mut values: HashMap<i32, i32> = HashMap::new<i32, i32>();
+  for (let number of &input) {
+    let count: &mut i32 = values.getOrInsert(number, 0);
+    count += 1;
+  }
+
+  Test::assertEq<u64>(values.length(), 3);
+  Test::assertEq<i32>(*values.get(&1).unwrap(), 3);
+  Test::assertEq<i32>(*values.get(&2).unwrap(), 2);
+  Test::assertEq<i32>(*values.get(&3).unwrap(), 1);
+}
+
+@test
+function getOrInsertSurvivesRehash(): void {
+  let mut values: HashMap<i32, i32> = HashMap::new<i32, i32>();
+  let mut key: i32 = 0;
+  while (key < 100) {
+    let slot: &mut i32 = values.getOrInsert(key, key * 2);
+    slot += 1;
+    key += 1;
+  }
+
+  Test::assertEq<u64>(values.length(), 100);
+  Test::assertEq<i32>(*values.get(&0).unwrap(), 1);
+  Test::assertEq<i32>(*values.get(&99).unwrap(), 199);
+}
+
+@test
+function insertAndGetBehaviorIsUnchanged(): void {
+  let mut values: HashMap<i32, i32> = HashMap::new<i32, i32>();
+
+  Test::assert(values.insert(1, 10).isNone());
+  Test::assertEq<i32>(values.insert(1, 20).unwrap(), 10);
+  Test::assertEq<i32>(*values.get(&1).unwrap(), 20);
+  Test::assert(values.get(&2).isNone());
+  Test::assertEq<u64>(values.length(), 1);
+}
+
+@test
+function forEachVisitsEveryPairOnce(): void {
+  let mut values: HashMap<i32, i32> = HashMap::new<i32, i32>();
+  values.insert(1, 10);
+  values.insert(2, 20);
+  values.insert(3, 30);
+
+  let mut keySum: i32 = 0;
+  let mut valueSum: i32 = 0;
+  let mut visits: u64 = 0;
+  values.forEach((key: &i32, value: &i32): void -> {
+    keySum += *key;
+    valueSum += *value;
+    visits += 1;
+  });
+
+  Test::assertEq<i32>(keySum, 6);
+  Test::assertEq<i32>(valueSum, 60);
+  Test::assertEq<u64>(visits, 3);
+}
+
+@test
+function forEachOnEmptyMapDoesNothing(): void {
+  let values: HashMap<i32, i32> = HashMap::new<i32, i32>();
+  let mut visits: u64 = 0;
+  values.forEach((key: &i32, value: &i32): void -> {
+    visits += 1;
+  });
+
+  Test::assertEq<u64>(visits, 0);
+}
+
+@test
+function intoEntriesMovesPairsOutOfTheMap(): void {
+  let mut values: HashMap<i32, i32> = HashMap::new<i32, i32>();
+  values.insert(1, 10);
+  values.insert(2, 20);
+  values.insert(3, 30);
+
+  let pairs: Vector<Entry<i32, i32>> = values.intoEntries();
+
+  Test::assertEq<u64>(pairs.length(), 3);
+  let mut keySum: i32 = 0;
+  let mut valueSum: i32 = 0;
+  for (let pair of &pairs) {
+    keySum += pair.key;
+    valueSum += pair.value;
+  }
+  Test::assertEq<i32>(keySum, 6);
+  Test::assertEq<i32>(valueSum, 60);
+}
+
+@test
+function intoEntriesOnEmptyMapReturnsEmptyVector(): void {
+  let values: HashMap<i32, i32> = HashMap::new<i32, i32>();
+  let pairs: Vector<Entry<i32, i32>> = values.intoEntries();
+
+  Test::assertEq<u64>(pairs.length(), 0);
+}
+
+@test
+function intoEntriesWorksWithOwningValues(): void {
+  let mut values: HashMap<i32, String> = HashMap::new<i32, String>();
+  values.insert(1, String::create("x"));
+  values.insert(2, String::create("yy"));
+
+  let pairs: Vector<Entry<i32, String>> = values.intoEntries();
+
+  Test::assertEq<u64>(pairs.length(), 2);
+  let mut totalLength: u64 = 0;
+  for (let pair: &Entry<i32, String> of &pairs) {
+    totalLength += pair.value.length();
+  }
+  Test::assertEq<u64>(totalLength, 3);
+}
+
+@test
+function intoEntriesTransfersDropResponsibilityExactlyOnce(): void {
+  let mut drops: i32 = 0;
+  {
+    let mut values: HashMap<DropKey, DropValue> = HashMap::new<DropKey, DropValue>();
+    values.insert(
+      DropKey { id: 1, marker: 1, counter: (&mut drops) as *mut i32 },
+      DropValue { marker: 10, counter: (&mut drops) as *mut i32 },
+    );
+    values.insert(
+      DropKey { id: 2, marker: 100, counter: (&mut drops) as *mut i32 },
+      DropValue { marker: 1000, counter: (&mut drops) as *mut i32 },
+    );
+
+    let pairs: Vector<Entry<DropKey, DropValue>> = values.intoEntries();
+    Test::assertEq<i32>(drops, 0);
+    Test::assertEq<u64>(pairs.length(), 2);
+  }
+
+  Test::assertEq<i32>(drops, 1111);
+}
+
+@test
+function topThreeByCountAfterCountingSortingAndTaking(): void {
+  let mut input: Vector<i32> = Vector::new<i32>();
+  let samples: i32[9] = [4, 4, 4, 4, 7, 7, 7, 9, 9];
+  for (let sample of samples) {
+    input.push(sample);
+  }
+  input.push(1);
+  input.push(2);
+
+  let mut values: HashMap<i32, i32> = HashMap::new<i32, i32>();
+  for (let number of &input) {
+    let count: &mut i32 = values.getOrInsert(number, 0);
+    count += 1;
+  }
+
+  let mut counts: Vector<Entry<i32, i32>> = values.intoEntries();
+  counts.sort((a: &Entry<i32, i32>, b: &Entry<i32, i32>): i32 -> {
+    return b.value - a.value;
+  });
+  let top: Vector<Entry<i32, i32>> = counts.take(3);
+
+  Test::assertEq<u64>(top.length(), 3);
+  Test::assertEq<i32>(top.get(0).unwrap().key, 4);
+  Test::assertEq<i32>(top.get(0).unwrap().value, 4);
+  Test::assertEq<i32>(top.get(1).unwrap().key, 7);
+  Test::assertEq<i32>(top.get(1).unwrap().value, 3);
+  Test::assertEq<i32>(top.get(2).unwrap().key, 9);
+  Test::assertEq<i32>(top.get(2).unwrap().value, 2);
+}
+
+@test
+function getOrInsertDropsUnusedKeyAndDefaultWhenKeyIsPresent(): void {
+  let mut drops: i32 = 0;
+  {
+    let mut values: HashMap<DropKey, DropValue> = HashMap::new<DropKey, DropValue>();
+    values.getOrInsert(
+      DropKey { id: 1, marker: 1, counter: (&mut drops) as *mut i32 },
+      DropValue { marker: 10, counter: (&mut drops) as *mut i32 },
+    );
+    Test::assertEq<i32>(drops, 0);
+
+    values.getOrInsert(
+      DropKey { id: 1, marker: 100, counter: (&mut drops) as *mut i32 },
+      DropValue { marker: 1000, counter: (&mut drops) as *mut i32 },
+    );
+    Test::assertEq<i32>(drops, 1100);
+  }
+
+  Test::assertEq<i32>(drops, 1111);
 }

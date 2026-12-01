@@ -61,6 +61,7 @@
 //! | `sort`       | `(&T, &T) -> i32`                             | In-place insertion sort               |
 //! | `map<U>`     | `(&T) -> U` → `Vector<U>`                    | Transform each element                |
 //! | `fold<U>`    | `U, (U, &T) -> U` → `U`                      | Fold with initial value               |
+//! | `take`       | `(self, u64)` → `Vector<T>`                  | Keep the first `n` elements, consuming |
 //!
 //! All callbacks are `@noescape`: the closure must not outlive the method call.
 //!
@@ -761,6 +762,41 @@ export record Vector<@owns T> {
       self.data[(j + 1) as u64] = key;
       i += 1;
     }
+  }
+
+  /// Keeps the first `count` elements and returns the vector, consuming `self`.
+  ///
+  /// Elements past `count` are dropped in place. When `count` is greater than
+  /// or equal to the length, every element is kept. The vector is consumed
+  /// (not copied) so this is sound for element types that are not Copy; clone
+  /// first when the original is still needed.
+  ///
+  /// # Example
+  ///
+  /// ```ignis
+  ///
+  /// let mut v: Vector<i32> = Vector::new<i32>();
+  /// v.push(10);
+  /// v.push(20);
+  /// v.push(30);
+  ///
+  /// let top: Vector<i32> = v.take(2);
+  /// // top is [10, 20]; v was moved
+  /// ```
+  public take(self, count: u64): Vector<T> {
+    let mut result: Vector<T> = self;
+
+    let mut index: u64 = count;
+    while (index < result.length) {
+      @dropInPlace<T>((&mut result.data[index]) as *mut T);
+      index += 1;
+    }
+
+    if (count < result.length) {
+      result.length = count;
+    }
+
+    return result;
   }
 
   /// Returns a new vector by applying `f` to each element.
