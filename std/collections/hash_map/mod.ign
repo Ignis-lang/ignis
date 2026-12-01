@@ -114,6 +114,7 @@
 //! | `getOrInsert`        | `&mut self`   | `&mut V` for a key, inserting a default when absent  |
 //! | `forEach`            | `&self`       | Visits every `(&K, &V)` pair                         |
 //! | `intoEntries`        | `self`        | Moves every pair into a `Vector<Entry<K, V>>`        |
+//! | `entries(&map)`      | free function | Copies every pair; K and V must be Copy              |
 //!
 //! `forEach` and `intoEntries` visit buckets in bucket order. That
 //! order depends on the hashes and the capacity, is unspecified, and may change
@@ -940,4 +941,29 @@ export record HashMap<@owns K: Hash & Eq, @owns V> {
     self.length = 0;
     self.tombstones = 0;
   }
+}
+
+/// Copies every pair of `map` into a `Vector<Entry<K, V>>`, leaving the map
+/// unchanged.
+///
+/// Only Copy keys and values can be copied out of a borrowed map; use
+/// `intoEntries()` to move the pairs out of any map. The order is the map's
+/// bucket order, which is unspecified.
+///
+/// # Example
+///
+/// ```ignis
+///
+/// let mut counts: HashMap<i32, i32> = HashMap::new<i32, i32>();
+/// counts.insert(7, 2);
+/// let pairs: Vector<Entry<i32, i32>> = entries(&counts);  // one Entry { 7, 2 }
+/// ```
+export function entries<K: Hash & Eq & Copy, V: Copy>(map: &HashMap<K, V>): Vector<Entry<K, V>> {
+  let mut result: Vector<Entry<K, V>> = Vector::new<Entry<K, V>>(map.length());
+
+  map.forEach((entryKey: &K, entryValue: &V): void -> {
+    result.push(Entry { key: *entryKey, value: *entryValue });
+  });
+
+  return result;
 }

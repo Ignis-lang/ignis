@@ -1,4 +1,4 @@
-import Entry, Eq, Hash, HashMap, HashSet from "std::collections";
+import Entry, Eq, Hash, HashMap, HashSet, entries from "std::collections";
 import HashSetMarker from "std::collections::hash_set";
 import Hasher from "std::hash";
 import Test from "std::test";
@@ -474,4 +474,27 @@ function getOrInsertDropsUnusedKeyAndDefaultWhenKeyIsPresent(): void {
   }
 
   Test::assertEq<i32>(drops, 1111);
+}
+
+@test
+function entriesCopiesEveryPairAndKeepsTheMap(): void {
+  let mut values: HashMap<i32, i32> = HashMap::new<i32, i32>();
+  values.insert(1, 10);
+  values.insert(2, 20);
+  values.insert(3, 30);
+
+  let pairs: Vector<Entry<i32, i32>> = entries(&values);
+  let mut keySum: i32 = 0;
+  let mut valueSum: i32 = 0;
+
+  for (let pair: &Entry<i32, i32> of pairs) {
+    keySum += pair.key;
+    valueSum += pair.value;
+  }
+
+  Test::assertEq<u64>(pairs.length(), 3);
+  Test::assertEq<i32>(keySum, 6);
+  Test::assertEq<i32>(valueSum, 60);
+  Test::assertEq<u64>(values.length(), 3);
+  Test::assertEq<i32>(*values.get(&2).unwrap(), 20);
 }
