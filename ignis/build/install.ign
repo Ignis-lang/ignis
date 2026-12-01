@@ -1,0 +1,91 @@
+import Env from "std::env";
+import Fs from "std::fs";
+import Path from "std::path";
+import Test from "std::test";
+
+import fingerprintCurrentExePath from "./fingerprint";
+
+/// The std an installed compiler ships with: `<prefix>/share/ignis/std` for a
+/// binary at `<prefix>/bin/ignis`, when that directory holds a `manifest.toml`.
+export function installedStdRootFor(executable: &Path::PathBuf): Option<Path::PathBuf> {
+  let Option::SOME(binDirectory) = executable.parent() else {
+    return Option::NONE;
+  };
+  let Option::SOME(prefix) = binDirectory.parent() else {
+    return Option::NONE;
+  };
+
+  let stdRoot: Path::PathBuf = prefix.join("share").join("ignis").join("std");
+
+  if (!Fs::exists(stdRoot.join("manifest.toml").asStr())) {
+    return Option::NONE;
+  }
+
+  return Option::SOME(stdRoot);
+}
+
+/// The std next to the running compiler, as `installedStdRootFor` finds it.
+export function installedStdRoot(): Option<Path::PathBuf> {
+  let Option::SOME(executable) = fingerprintCurrentExePath() else {
+    return Option::NONE;
+  };
+
+  return installedStdRootFor(&executable);
+}
+
+/// Sets `IGNIS_STD_PATH` to the std installed next to the running compiler
+/// when the variable is unset, so every consumer of the variable (the build,
+/// `init`, the language server, child processes) sees the same default.
+/// Returns whether it did.
+///
+/// `--std-path` and a project's `std_path` still win, because they are
+/// consulted before `IGNIS_STD_PATH`.
+export function applyInstalledStdRoot(): boolean {
+  if (let Option::SOME(_) = Env::get("IGNIS_STD_PATH")) {
+    return false;
+  }
+
+  let Option::SOME(stdRoot) = installedStdRoot() else {
+    return false;
+  };
+
+  return Env::set("IGNIS_STD_PATH", stdRoot.asStr());
+}
+
+function installTestPrefix(name: str): Path::PathBuf {
+  let Result::OK(prefix) = Fs::createTempDir(name) else {
+    Test::fail();
+    return Path::PathBuf::create("/nonexistent");
+  };
+
+  return prefix;
+}
+
+/// A binary under `<prefix>/bin` finds the std installed under
+/// `<prefix>/share/ignis/std`.
+@test
+function installedStdRootFindsTheSharedStd(): void {
+  let prefix: Path::PathBuf = installTestPrefix("ignis-install-found");
+  let stdRoot: Path::PathBuf = prefix.join("share").join("ignis").join("std");
+  Test::assert(Fs::createDirAll(stdRoot.asStr()).isOk());
+  Test::assert(Fs::write(stdRoot.join("manifest.toml").asStr(), "[modules]\n").isOk());
+
+  let executable: Path::PathBuf = prefix.join("bin").join("ignis");
+  let Option::SOME(found) = installedStdRootFor(&executable) else {
+    Test::fail();
+    return;
+  };
+
+  Test::assertEq<str>(found.asStr(), stdRoot.asStr());
+}
+
+/// A std directory without a manifest is not an installed std.
+@test
+function installedStdRootNeedsAManifest(): void {
+  let prefix: Path::PathBuf = installTestPrefix("ignis-install-bare");
+  let stdRoot: Path::PathBuf = prefix.join("share").join("ignis").join("std");
+  Test::assert(Fs::createDirAll(stdRoot.asStr()).isOk());
+
+  let executable: Path::PathBuf = prefix.join("bin").join("ignis");
+  Test::assert(installedStdRootFor(&executable).isNone());
+}
