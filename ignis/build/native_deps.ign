@@ -38,7 +38,10 @@ export function missingHeaderOf(stderr: &String): Option<String> {
       header = header.substringBytes(1, header.length() - 1);
     }
 
-    if (header.length() == 0) {
+    // gcc reports a source file it cannot open the same way
+    // (`cc1: fatal error: unit.c: No such file or directory`); only a header
+    // is a missing development package.
+    if (!header.endsWith(".h")) {
       continue;
     }
 
@@ -95,6 +98,12 @@ function missingHeaderOfIgnoresUnrelatedErrors(): void {
 
   let empty: String = String::create("");
   Test::assert(missingHeaderOf(&empty).isNone());
+}
+
+@test
+function missingHeaderOfIgnoresAMissingSourceFile(): void {
+  let stderr: String = String::create("cc1: fatal error: build/user/src/day_1.c: No such file or directory\ncompilation terminated.\n");
+  Test::assert(missingHeaderOf(&stderr).isNone());
 }
 
 @test
