@@ -161,11 +161,14 @@ export function doctorReportText(report: &DoctorReport): String {
   };
 
   text.pushStr("\nstd     ");
-  text.push(&doctorStdText(report));
+  let stdText: String = doctorStdText(report);
+  text.push(&stdText);
   text.pushStr("\ncc      ");
-  text.push(&doctorToolText(&report.cc));
+  let ccText: String = doctorToolText(&report.cc);
+  text.push(&ccText);
   text.pushStr("\nar      ");
-  text.push(&doctorToolText(&report.ar));
+  let arText: String = doctorToolText(&report.ar);
+  text.push(&arText);
 
   if (report.headers.length() > 0) {
     text.pushStr("\nnative headers (optional):");
@@ -383,10 +386,8 @@ function doctorReportTextRejectsAStdWithoutAManifest(): void {
   let mut report: DoctorReport = doctorTestReport(std, Option::SOME("/usr/bin/cc"), Option::SOME("/usr/bin/ar"));
   report.stdHasManifest = false;
 
-  Test::assertEq<boolean>(
-    doctorReportText(&report).contains(&String::create("std     not found: /bare (from --std-path) has no manifest.toml;")),
-    true,
-  );
+  let expected: String = String::create("std     not found: /bare (from --std-path) has no manifest.toml;");
+  Test::assertEq<boolean>(doctorReportText(&report).contains(&expected), true);
   Test::assertEq<i32>(doctorExitCode(&report), 1);
 }
 
