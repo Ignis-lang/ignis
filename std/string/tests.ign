@@ -1057,3 +1057,149 @@ function toScalarsOfEmptyIsEmpty(): void {
   let text: String = String::new();
   Test::assertEq<u64>(text.toScalars().length(), 0);
 }
+
+function joinSegments(segments: &Vector<String>): String {
+  let mut joined: String = String::new();
+  let mut index: u64 = 0;
+
+  while (index < segments.length()) {
+    if (index > 0) {
+      joined.pushChar('|');
+    }
+
+    if (let Option::SOME(segment) = segments.get(index)) {
+      joined.pushStr(segment.toStr());
+    }
+
+    index += 1;
+  }
+
+  return joined;
+}
+
+@test
+function splitOnCharSeparatorKeepsEmptyAndTrailingSegments(): void {
+  let text: String = String::create("a,b,,c,");
+  let segments: Vector<String> = text.split(',');
+  let joined: String = joinSegments(&segments);
+
+  Test::assertEq<u64>(segments.length(), 5);
+  Test::assertEq<str>(joined.toStr(), "a|b||c|");
+}
+
+@test
+function splitOnMultiByteCharSeparator(): void {
+  let text: String = String::create("uno→dos→tres");
+  let segments: Vector<String> = text.split('→');
+  let joined: String = joinSegments(&segments);
+
+  Test::assertEq<u64>(segments.length(), 3);
+  Test::assertEq<str>(joined.toStr(), "uno|dos|tres");
+}
+
+@test
+function splitOnCharSeparatorWithoutMatchReturnsWholeText(): void {
+  let text: String = String::create("abc");
+  let empty: String = String::new();
+  let segments: Vector<String> = text.split(',');
+  let emptySegments: Vector<String> = empty.split(',');
+  let joined: String = joinSegments(&segments);
+
+  Test::assertEq<u64>(segments.length(), 1);
+  Test::assertEq<str>(joined.toStr(), "abc");
+  Test::assertEq<u64>(emptySegments.length(), 1);
+}
+
+@test
+function splitWithCharPredicateReceivesDecodedScalars(): void {
+  let text: String = String::create("a b\tcñd");
+  let segments: Vector<String> = text.split((c: char): boolean -> {
+    return c == ' ' || c == '\t' || c == 'ñ';
+  });
+  let joined: String = joinSegments(&segments);
+
+  Test::assertEq<u64>(segments.length(), 4);
+  Test::assertEq<str>(joined.toStr(), "a|b|c|d");
+}
+
+@test
+function splitWithBytePredicateStillSplitsOnBytes(): void {
+  let text: String = String::create("x;y;;z");
+  let segments: Vector<String> = text.split((b: u8): boolean -> {
+    return b == ';' as u8;
+  });
+  let joined: String = joinSegments(&segments);
+
+  Test::assertEq<u64>(segments.length(), 4);
+  Test::assertEq<str>(joined.toStr(), "x|y||z");
+}
+
+@test
+function findWithCharReturnsByteOffsetOfFirstMatch(): void {
+  let text: String = String::create("añb,c,d");
+  let missing: Option<u64> = text.find('x');
+
+  Test::assertEq<u64>(match (text.find(',')) { Option::SOME(value) -> value, Option::NONE -> 99 }, 4);
+  Test::assertEq<u64>(match (text.find('b')) { Option::SOME(value) -> value, Option::NONE -> 99 }, 3);
+  Test::assertEq<u64>(
+    match (text.find((c: char): boolean -> { return c == 'ñ'; })) {
+      Option::SOME(value) -> value,
+      Option::NONE -> 99,
+    },
+    1,
+  );
+  Test::assert(match (missing) { Option::SOME(_) -> false, Option::NONE -> true });
+}
+
+@test
+function findLastWithCharReturnsByteOffsetOfLastMatch(): void {
+  let text: String = String::create("/usr/ñ/bin");
+  let missing: Option<u64> = text.findLast('x');
+
+  Test::assertEq<u64>(match (text.findLast('/')) { Option::SOME(value) -> value, Option::NONE -> 99 }, 7);
+  Test::assertEq<u64>(
+    match (text.findLast((c: char): boolean -> { return c == 'ñ'; })) {
+      Option::SOME(value) -> value,
+      Option::NONE -> 99,
+    },
+    5,
+  );
+  Test::assert(match (missing) { Option::SOME(_) -> false, Option::NONE -> true });
+}
+
+@test
+function trimWhereWithCharPredicateStripsScalarsAtBothEnds(): void {
+  let text: String = String::create("ñ- hola -ñ");
+  let everything: String = String::create("ññ");
+  let trimmed: String = text.trimWhere((c: char): boolean -> {
+    return c == 'ñ' || c == '-' || c == ' ';
+  });
+  let emptied: String = everything.trimWhere((c: char): boolean -> {
+    return c == 'ñ';
+  });
+
+  Test::assertEq<str>(trimmed.toStr(), "hola");
+  Test::assertEq<u64>(emptied.length(), 0);
+}
+
+@test
+function trimWhereWithBytePredicateStillStripsBytes(): void {
+  let text: String = String::create("  hola  ");
+  let trimmed: String = text.trimWhere((b: u8): boolean -> {
+    return b == ' ' as u8;
+  });
+
+  Test::assertEq<str>(trimmed.toStr(), "hola");
+}
+
+@test
+function findByteStillReturnsByteOffsets(): void {
+  let text: String = String::create("a/b/c");
+
+  Test::assertEq<u64>(match (text.findByte((b: u8): boolean -> {
+  return b == '/' as u8;
+})) { Option::SOME(value) -> value, Option::NONE -> 99 }, 1);
+  Test::assertEq<u64>(match (text.findLastByte((b: u8): boolean -> {
+  return b == '/' as u8;
+})) { Option::SOME(value) -> value, Option::NONE -> 99 }, 3);
+}

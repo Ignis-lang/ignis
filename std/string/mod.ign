@@ -89,10 +89,10 @@
 //!
 //!   Io::println(msg);
 //!
-//!   // Byte-level: trim whitespace and split on commas
+//!   // Trim whitespace and split on commas
 //!   let csv: String = String::create("  a,b,c  ");
-//!   let trimmed: String = csv.trimWhere((b: u8): boolean -> { return b == 32; });
-//!   let parts: Vector<String> = trimmed.split((b: u8): boolean -> { return b == 44; });
+//!   let trimmed: String = csv.trimAsciiWhitespace();
+//!   let parts: Vector<String> = trimmed.split(',');
 //!   // parts: ["a", "b", "c"]
 //!
 //!   return 0;
@@ -1593,6 +1593,108 @@ export record String {
     return Option::NONE;
   }
 
+  /// Returns the byte offset of the first Unicode scalar matching
+  /// `predicate`, or `Option::NONE` if none matches.
+  ///
+  /// Invalid UTF-8 bytes reach `predicate` as U+FFFD, one byte at a time.
+  ///
+  /// # Example
+  ///
+  /// ```ignis
+  ///
+  /// let s: String = String::create("año nuevo");
+  /// let space: Option<u64> = s.find((c: char): boolean -> { return c == ' '; });
+  /// // space == Option::SOME(4), a byte offset: 'ñ' takes two bytes
+  /// ```
+  public find(&self, @noescape predicate: (char) -> boolean): Option<u64> {
+    let mut index: u64 = 0;
+
+    while (index < self.len) {
+      let mut end: u64 = index;
+
+      if (predicate(self.scalarAt(index, &mut end))) {
+        return Option::SOME(index);
+      }
+
+      index = end;
+    }
+
+    return Option::NONE;
+  }
+
+  /// Returns the byte offset of the first occurrence of `target`, or
+  /// `Option::NONE` if the string does not contain it.
+  ///
+  /// # Example
+  ///
+  /// ```ignis
+  ///
+  /// let s: String = String::create("key=value");
+  /// let equals: Option<u64> = s.find('=');  // Option::SOME(3)
+  /// ```
+  public find(&self, target: char): Option<u64> {
+    return self.find((value: char): boolean -> {
+      return value == target;
+    });
+  }
+
+  /// Returns the byte offset of the last Unicode scalar matching
+  /// `predicate`, or `Option::NONE` if none matches.
+  ///
+  /// Invalid UTF-8 bytes reach `predicate` as U+FFFD, one byte at a time.
+  public findLast(&self, @noescape predicate: (char) -> boolean): Option<u64> {
+    let mut found: Option<u64> = Option::NONE;
+    let mut index: u64 = 0;
+
+    while (index < self.len) {
+      let mut end: u64 = index;
+
+      if (predicate(self.scalarAt(index, &mut end))) {
+        found = Option::SOME(index);
+      }
+
+      index = end;
+    }
+
+    return found;
+  }
+
+  /// Returns the byte offset of the last occurrence of `target`, or
+  /// `Option::NONE` if the string does not contain it.
+  ///
+  /// # Example
+  ///
+  /// ```ignis
+  ///
+  /// let s: String = String::create("/usr/local/bin");
+  /// let slash: Option<u64> = s.findLast('/');  // Option::SOME(10)
+  /// ```
+  public findLast(&self, target: char): Option<u64> {
+    return self.findLast((value: char): boolean -> {
+      return value == target;
+    });
+  }
+
+  /// Decodes the Unicode scalar at byte `index` and writes the byte offset
+  /// after it, which is always past `index`. An invalid UTF-8 byte decodes
+  /// as U+FFFD and spans one byte.
+  private scalarAt(&self, index: u64, outEnd: &mut u64): char {
+    let mut end: u64 = index;
+    let mut value: char = UNICODE_REPLACEMENT as char;
+
+    if (let Option::SOME(decoded) = self.charAt(index, &mut end)) {
+      value = decoded;
+    }
+
+    if (end <= index) {
+      end = index + 1;
+    }
+
+    *outEnd = end;
+
+    return value;
+  }
+
   /// Returns a new string with leading and trailing bytes stripped
   /// where `predicate` returns `true`.
   ///
@@ -1665,7 +1767,52 @@ export record String {
     return self.substring(start as i64, trimLen);
   }
 
+  /// Returns a new string without the leading and trailing Unicode scalars
+  /// for which `predicate` returns `true`.
+  ///
+  /// Returns an empty string if every scalar matches. Invalid UTF-8 bytes
+  /// reach `predicate` as U+FFFD, one byte at a time.
+  ///
+  /// # Example
+  ///
+  /// ```ignis
+  ///
+  /// let s: String = String::create("-- hola --");
+  /// let trimmed: String = s.trimWhere((c: char): boolean -> {
+  ///   return c == '-' || c == ' ';
+  /// });
+  /// // trimmed == "hola"
+  /// ```
+  public trimWhere(&self, @noescape predicate: (char) -> boolean): String {
+    let mut keptStart: u64 = self.len;
+    let mut keptEnd: u64 = 0;
+    let mut index: u64 = 0;
+
+    while (index < self.len) {
+      let mut end: u64 = index;
+
+      if (!predicate(self.scalarAt(index, &mut end))) {
+        if (keptStart == self.len) {
+          keptStart = index;
+        }
+
+        keptEnd = end;
+      }
+
+      index = end;
+    }
+
+    if (keptEnd <= keptStart) {
+      return String::new();
+    }
+
+    return self.substringBytes(keptStart, keptEnd);
+  }
+
   /// Splits the string at each byte where `predicate` returns `true`.
+  ///
+  /// Prefer `split(separator: char)` or `split((char) -> boolean)`, which
+  /// work on Unicode scalars; this form sees raw UTF-8 bytes.
   ///
   /// The matching (separator) bytes are **not** included in the resulting
   /// segments. Adjacent separators produce empty strings. A trailing
@@ -1703,7 +1850,7 @@ export record String {
   ///
   /// let csv: String = String::create("alice,bob,charlie");
   ///
-  /// // Split on commas (byte 44)
+  /// // Split on commas (byte 44); `split(',')` does the same
   /// let parts: Vector<String> = csv.split((b: u8): boolean -> {
   ///   return b == 44;
   /// });
@@ -1743,6 +1890,66 @@ export record String {
     }
 
     return result;
+  }
+
+  /// Splits the string at every decoded UTF-8 scalar for which `predicate`
+  /// returns `true`.
+  ///
+  /// The matching scalars are not included in the segments. Adjacent
+  /// separators produce empty strings, a trailing separator produces a
+  /// trailing empty string, and an empty string yields one empty segment.
+  /// Invalid UTF-8 bytes reach `predicate` as U+FFFD, one byte at a time.
+  ///
+  /// # Example
+  ///
+  /// ```ignis
+  ///
+  /// let text: String = String::create("a b\tc");
+  /// let words: Vector<String> = text.split((c: char): boolean -> {
+  ///   return c == ' ' || c == '\t';
+  /// });
+  /// // words: ["a", "b", "c"]
+  /// ```
+  public split(&self, @noescape predicate: (char) -> boolean): Vector<String> {
+    let mut result: Vector<String> = Vector::new<String>();
+    let mut start: u64 = 0;
+    let mut i: u64 = 0;
+
+    while (i < self.len) {
+      let mut end: u64 = i;
+
+      if (predicate(self.scalarAt(i, &mut end))) {
+        result.push(self.substringBytes(start, i));
+        start = end;
+      }
+
+      i = end;
+    }
+
+    result.push(self.substringBytes(start, self.len));
+
+    return result;
+  }
+
+  /// Splits the string at every occurrence of `separator`.
+  ///
+  /// The separator is not included in the segments. Adjacent separators
+  /// produce empty strings, a trailing separator produces a trailing empty
+  /// string, and a string without `separator` yields itself as the only
+  /// segment.
+  ///
+  /// # Example
+  ///
+  /// ```ignis
+  ///
+  /// let csv: String = String::create("alice,bob,,carol");
+  /// let parts: Vector<String> = csv.split(',');
+  /// // parts: ["alice", "bob", "", "carol"]
+  /// ```
+  public split(&self, separator: char): Vector<String> {
+    return self.split((value: char): boolean -> {
+      return value == separator;
+    });
   }
 
   // ---------------------------------------------------------------------------
