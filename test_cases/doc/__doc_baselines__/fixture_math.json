@@ -5,6 +5,21 @@
       "name": "math"
     },
     {
+      "name": "std::collections",
+      "doc": "  \n# Collections  \n  \nHash-based collection entrypoint.  \n  \n## Overview  \n  \n`std::collections` re-exports deterministic hash-table containers and the  \n`Hash`/`Eq` traits needed by user-defined keys.  \n  \n## Exports  \n  \n| Export     | Description                                      |  \n|------------|--------------------------------------------------|  \n| `HashMap`  | Open-addressed key/value map with linear probing |  \n| `Entry`    | Key/value pair produced by `HashMap` extraction  |  \n| `entries`  | Copies the Copy pairs of a `HashMap` to a Vector |  \n| `HashSet`  | Set built on top of `HashMap`                    |  \n| `BitSet`   | Dense deterministic membership set for `u32` ids |  \n| `Hash`     | Trait for feeding key bytes into `Hasher`        |  \n| `Eq`       | Marker for canonical equality support            |  \n  \n## Notes  \n  \nHashing is deterministic, not randomized. Do not expose these collections as  \na denial-of-service boundary for attacker-controlled keys without additional  \nprotections."
+    },
+    {
+      "name": "std::collections::bit_set"
+    },
+    {
+      "name": "std::collections::hash_map",
+      "doc": "# HashMap  \n  \nDeterministic open-addressed hash map with linear probing.  \n  \n## Overview  \n  \n`HashMap<K, V>` stores keys and values in parallel contiguous buffers.  \nLookup uses:  \n  \n- deterministic hashing via `std::hash::Hasher`  \n- open addressing  \n- linear probing  \n- tombstones for removed entries  \n  \nThe map grows when the configured load factor would be exceeded.  \nCapacity is always managed in buckets, not bytes.  \n  \n## Key Requirements  \n  \nKeys must satisfy `Hash & Eq`.  \n  \nIn practice that means user-defined key types usually provide:  \n  \n- `@implements(Hash, Eq)` on the record  \n- a `hash(&self, hasher: &mut Hasher): void` method  \n- an `equals(&self, other: &K): boolean` method  \n  \n## Bucket States  \n  \n```text  \n  state = 0  -> empty  \n  state = 1  -> occupied  \n  state = 2  -> tombstone  \n```  \n  \nEmpty buckets stop probing. Tombstones preserve probe chains after remove.  \n  \n## Memory Layout  \n  \n```text  \n  HashMap<K, V>  \n  ┌────────────────────────────────────────────────────────────┐  \n  │ states:  [E|O|T|O|...]                                    │  \n  │ hashes:  [0|h|0|h|...]                                    │  \n  │ keys:    [ |K| |K|...]                                    │  \n  │ values:  [ |V| |V|...]                                    │  \n  │ length: active occupied buckets                           │  \n  │ tombstones: removed buckets still participating in probe  │  \n  │ capacity: total bucket count                              │  \n  └────────────────────────────────────────────────────────────┘  \n```  \n  \n`keys` and `values` are manual-storage buffers. Only buckets marked as  \noccupied contain initialized logical elements.  \n  \n## Probe Sequence  \n  \nA lookup starts at `hash % capacity` and advances one slot at a time until:  \n  \n- it finds an empty bucket (`not present`)  \n- it finds a matching occupied bucket (`present`)  \n- it has examined every bucket (`full-table miss`)  \n  \n```text  \n  capacity = 8  \n  start = hash % 8 = 3  \n  \n  index:   0   1   2   3   4   5   6   7  \n  state:   E   T   O   O   T   O   E   E  \n                       ^  \n                       start  \n  \n  probe order: 3 -> 4 -> 5 -> 6  \n  \n  - slot 3: occupied, different key  \n  - slot 4: tombstone, continue  \n  - slot 5: occupied, different key  \n  - slot 6: empty, stop -> key does not exist  \n```  \n  \n## Insert / Replace Rules  \n  \nInsert first reserves enough capacity, then probes exactly like lookup.  \n  \nDuring probing it tracks:  \n  \n- the first tombstone encountered  \n- whether an existing matching key was found  \n  \nThat gives three possible outcomes:  \n  \n1. matching key found -> replace value  \n2. no key found, tombstone seen -> reuse first tombstone  \n3. no key found, no tombstone seen -> use first empty bucket  \n  \n## Drop Behavior  \n  \n`HashMap` owns both the key and the value stored in an occupied bucket.  \n  \nThat means:  \n  \n- replacing an entry drops the previous key and returns the previous value  \n- removing an entry drops the key and returns the value  \n- `clear()` drops every occupied key/value pair  \n- `drop()` calls `clear()` and then frees the backing buffers  \n  \nTombstones do not hold logical values anymore; they only preserve probing  \nstructure until the next rehash.  \n  \n## Entry Access  \n  \n| Method               | Receiver      | Description                                          |  \n|----------------------|---------------|------------------------------------------------------|  \n| `getOrInsert`        | `&mut self`   | `&mut V` for a key, inserting a default when absent  |  \n| `forEach`            | `&self`       | Visits every `(&K, &V)` pair                         |  \n| `intoEntries`        | `self`        | Moves every pair into a `Vector<Entry<K, V>>`        |  \n| `entries(&map)`      | free function | Copies every pair; K and V must be Copy              |  \n  \n`forEach` and `intoEntries` visit buckets in bucket order. That  \norder depends on the hashes and the capacity, is unspecified, and may change  \nwhen the map grows; sort the result when a specific order is needed.  \n  \n## Complexity  \n  \nAverage-case complexity:  \n  \n- `insert`  -> `O(1)`  \n- `getOrInsert` -> `O(1)`  \n- `get`     -> `O(1)`  \n- `remove`  -> `O(1)`  \n- `reserve` -> `O(n)` when rehashing occurs  \n  \nWorst-case probe chains are linear in the bucket count.  \n  \n## Example  \n  \n```ignis  \nimport Eq from \"std::collections\";  \nimport Hash from \"std::collections\";  \nimport HashMap from \"std::collections\";  \nimport Hasher from \"std::hash\";  \n  \n@implements(Hash, Eq)  \nrecord Key {  \n  id: i32;  \n  \n  hash(&self, hasher: &mut Hasher): void {  \n    let mut state: &mut Hasher = hasher;  \n    state.writeI32(self.id);  \n  }  \n  \n  equals(&self, other: &Key): boolean {  \n    return self.id == other.id;  \n  }  \n}  \n  \nfunction main(): i32 {  \n  let mut map: HashMap<Key, i32> = HashMap::new<Key, i32>();  \n  map.insert(Key { id: 1 }, 10);  \n  map.insert(Key { id: 2 }, 20);  \n  \n  let lookup: Key = Key { id: 2 };  \n  let value: i32 = match (map.get(&lookup)) {  \n    Option::SOME(found) -> *found,  \n    Option::NONE -> -1,  \n  };  \n  \n  return value;  \n}  \n```"
+    },
+    {
+      "name": "std::collections::hash_set",
+      "doc": "# HashSet  \n  \nDeterministic hash set built on top of `HashMap<T, HashSetMarker>`.  \n  \n## Overview  \n  \n`HashSet<T>` stores only keys. Internally it delegates storage, probing,  \nresizing, and drop behavior to `HashMap<T, HashSetMarker>`.  \n  \nThis means the set inherits the same deterministic hashing behavior as  \n`HashMap` while exposing a simpler presence/absence API.  \n  \n## Marker Payload  \n  \n`HashSetMarker` is a zero-sized marker payload used internally so the set  \ncan be implemented on top of `HashMap` without storing a meaningful value.  \n  \n## How It Works  \n  \n`HashSet<T>` is intentionally thin. It does not reimplement probing,  \nresizing, tombstones, or raw storage management.  \n  \nInstead, it delegates to `HashMap<T, HashSetMarker>` and translates the map  \nAPI into set semantics:  \n  \n```text  \n  HashSet::insert(value)  \n    -> HashMap::insert(value, HashSetMarker {})  \n    -> returns true only when the key was absent  \n  \n  HashSet::contains(value)  \n    -> HashMap::get(value)  \n    -> presence/absence only  \n  \n  HashSet::remove(value)  \n    -> HashMap::remove(value)  \n    -> returns true only when the key existed  \n```  \n  \nThis keeps the public API simple while reusing the proven `HashMap`  \nimplementation for all hash-table mechanics.  \n  \n## Key Requirements  \n  \nElements must satisfy `Hash & Eq`.  \n  \n## Example  \n  \n```ignis  \nimport Eq from \"std::collections\";  \nimport Hash from \"std::collections\";  \nimport HashSet from \"std::collections\";  \nimport Hasher from \"std::hash\";  \n  \n@implements(Hash, Eq)  \nrecord Key {  \n  id: i32;  \n  \n  hash(&self, hasher: &mut Hasher): void {  \n    let mut state: &mut Hasher = hasher;  \n    state.writeI32(self.id);  \n  }  \n  \n  equals(&self, other: &Key): boolean {  \n    return self.id == other.id;  \n  }  \n}  \n  \nfunction main(): i32 {  \n  let mut set: HashSet<Key> = HashSet::new<Key>();  \n  set.insert(Key { id: 1 });  \n  \n  let lookup: Key = Key { id: 1 };  \n  return set.contains(&lookup) ? 0 : 1;  \n}  \n```"
+    },
+    {
       "name": "std::format",
       "doc": "  \n# Format Module  \n  \nFormatting traits for user-defined textual representations.  \n  \n## Exports  \n  \n| Export    | Description                                               |  \n|-----------|-----------------------------------------------------------|  \n| `Display` | `display(&self): String`, with a reflective record default and implementations for primitives, `str`, `String`, `Option` and `Vector` |  \n  \n## Example  \n  \n```ignis  \n@implements(Display)  \nrecord Point {  \n  public x: i32;  \n  public label: String;  \n}  \n  \nlet point: Point = Point { x: 1, label: String::create(\"origin\") };  \nlet text: String = point.display(); // Point { x: 1, label: origin }  \n```  \n  \nEnums still need a hand-written `display`: the default walks record  \nfields only (see `std::format::display`)."
     },
@@ -102,7 +117,7 @@
     },
     {
       "name": "std::string",
-      "doc": "  \n# String Module  \n  \nOwned, heap-backed UTF-8 byte string type and related utilities.  \n  \n## Overview  \n  \n`String` is a value-type record whose `data` buffer lives on the heap.  \nIt implements `Drop` so the buffer is freed automatically when the  \nowning binding goes out of scope, and `Clone` for explicit deep copies.  \nIts storage is an owned UTF-8 byte buffer with a byte-counted `len` field.  \n  \n`str` is the primitive immutable string-slice type (`const char*` in C).  \nIn v0.4 it remains a borrowed NUL-terminated UTF-8 byte view.  \nString literals have type `str`. Use `String::create(s)` to create an  \nowned copy from a `str`.  \n  \nInterior NUL bytes are preserved in owned storage.  \ntoStr() is a zero-copy interop view.  \nC-string consumers may stop at the first interior NUL.  \n  \n## Memory Layout  \n  \n```text  \n  String  \n  ┌──────────────┐  \n  │ data ────────┼──────► ┌───┬───┬───┬───┬───┬───┬───┬───┐  \n  │ len: 5       │        │ h │ e │ l │ l │ o │   │   │   │  \n  │ cap: 8       │        └───┴───┴───┴───┴───┴───┴───┴───┘  \n  └──────────────┘        ◄── used bytes ──►◄─ reserved ──►  \n```  \n  \nFields mirror the C runtime's `IgnisString` layout exactly:  \n- `data` — pointer to the backing byte buffer (or `null` before init)  \n- `len`  — number of bytes currently stored  \n- `cap`  — total bytes allocated  \n  \n## UTF-8 Scanning and Bytes  \n  \n`String` stays byte-backed. APIs that need parser or diagnostic offsets keep  \nthose byte positions internal to the caller while decoding `char` values at  \nexplicit byte boundaries.  \n  \n`charAt` and `pushChar` work with decoded `char` values, while `byteAt`,  \n`pushByte`, `forEachByte`, `findByte`, `trimWhere`, and `split` keep raw byte  \nbehavior explicit.  \n  \n## Higher-Order Iteration Methods  \n  \nString provides callback-based operations for char/byte iteration,  \nsearching, trimming, and splitting:  \n  \n| Method        | Callback signature   | Returns            | Description                        |  \n|---------------|----------------------|--------------------|------------------------------------|  \n| `forEach`     | `(char) -> void`     | `void`             | Iterate scalar `char` values       |  \n| `forEachByte` | `(u8) -> void`       | `void`             | Iterate over every byte            |  \n| `map`         | `(char) -> char`     | `String`           | Transform scalar `char` values     |  \n| `mapBytes`    | `(u8) -> u8`         | `String`           | Transform bytes directly           |  \n| `findByte`    | `(u8) -> boolean`    | `Option<u64>`      | Index of first matching byte       |  \n| `findLastByte`| `(u8) -> boolean`    | `Option<u64>`      | Index of last matching byte        |  \n| `trimWhere`   | `(u8) -> boolean`    | `String`           | Strip leading/trailing bytes       |  \n| `split`       | `(u8) -> boolean`    | `Vector<String>`   | Split into segments                |  \n  \nAll callbacks are `@noescape`: the closure must not outlive the method call.  \n  \n## Byte Conversion  \n  \n| Method    | Returns         | Description                        |  \n|-----------|-----------------|------------------------------------|  \n| `toBytes` | `Vector<u8>`    | Copy bytes into a byte vector      |  \n| `toScalars` | `Vector<char>` | Decode into Unicode scalars        |  \n| `toChars` | `Vector<char>`  | Deprecated: one `char` per byte     |  \n  \n## Numeric Conversions  \n  \n`String::create` is overloaded for all numeric primitives (`i8` through  \n`f64`), plus `str`. Extension methods provide `.toString()` on every  \nprimitive type.  \n  \n## Example  \n  \n```ignis  \nimport Io from \"std::io\";  \n  \nfunction main(): i32 {  \n  let greeting: String = String::create(\"hello\");  \n  let world: str = \" world\";  \n  let msg: String = greeting.concat(world);  \n  \n  Io::println(msg);  \n  \n  // Byte-level: trim whitespace and split on commas  \n  let csv: String = String::create(\"  a,b,c  \");  \n  let trimmed: String = csv.trimWhere((b: u8): boolean -> { return b == 32; });  \n  let parts: Vector<String> = trimmed.split((b: u8): boolean -> { return b == 44; });  \n  // parts: [\"a\", \"b\", \"c\"]  \n  \n  return 0;  \n}  \n```"
+      "doc": "  \n# String Module  \n  \nOwned, heap-backed UTF-8 byte string type and related utilities.  \n  \n## Overview  \n  \n`String` is a value-type record whose `data` buffer lives on the heap.  \nIt implements `Drop` so the buffer is freed automatically when the  \nowning binding goes out of scope, and `Clone` for explicit deep copies.  \nIts storage is an owned UTF-8 byte buffer with a byte-counted `len` field.  \n  \n`str` is the primitive immutable string-slice type (`const char*` in C).  \nIn v0.4 it remains a borrowed NUL-terminated UTF-8 byte view.  \nString literals have type `str`. Use `String::create(s)` to create an  \nowned copy from a `str`.  \n  \nInterior NUL bytes are preserved in owned storage.  \ntoStr() is a zero-copy interop view.  \nC-string consumers may stop at the first interior NUL.  \n  \n## Memory Layout  \n  \n```text  \n  String  \n  ┌──────────────┐  \n  │ data ────────┼──────► ┌───┬───┬───┬───┬───┬───┬───┬───┐  \n  │ len: 5       │        │ h │ e │ l │ l │ o │   │   │   │  \n  │ cap: 8       │        └───┴───┴───┴───┴───┴───┴───┴───┘  \n  └──────────────┘        ◄── used bytes ──►◄─ reserved ──►  \n```  \n  \nFields mirror the C runtime's `IgnisString` layout exactly:  \n- `data` — pointer to the backing byte buffer (or `null` before init)  \n- `len`  — number of bytes currently stored  \n- `cap`  — total bytes allocated  \n  \n## UTF-8 Scanning and Bytes  \n  \n`String` stays byte-backed. APIs that need parser or diagnostic offsets keep  \nthose byte positions internal to the caller while decoding `char` values at  \nexplicit byte boundaries.  \n  \n`charAt` and `pushChar` work with decoded `char` values, while `byteAt`,  \n`pushByte`, `forEachByte`, `findByte`, `trimWhere`, and `split` keep raw byte  \nbehavior explicit.  \n  \n## Higher-Order Iteration Methods  \n  \nString provides callback-based operations for char/byte iteration,  \nsearching, trimming, and splitting:  \n  \n| Method        | Callback signature   | Returns            | Description                        |  \n|---------------|----------------------|--------------------|------------------------------------|  \n| `forEach`     | `(char) -> void`     | `void`             | Iterate scalar `char` values       |  \n| `forEachByte` | `(u8) -> void`       | `void`             | Iterate over every byte            |  \n| `map`         | `(char) -> char`     | `String`           | Transform scalar `char` values     |  \n| `mapBytes`    | `(u8) -> u8`         | `String`           | Transform bytes directly           |  \n| `findByte`    | `(u8) -> boolean`    | `Option<u64>`      | Index of first matching byte       |  \n| `findLastByte`| `(u8) -> boolean`    | `Option<u64>`      | Index of last matching byte        |  \n| `trimWhere`   | `(u8) -> boolean`    | `String`           | Strip leading/trailing bytes       |  \n| `split`       | `(u8) -> boolean`    | `Vector<String>`   | Split into segments                |  \n  \nAll callbacks are `@noescape`: the closure must not outlive the method call.  \n  \n## Byte Conversion  \n  \n| Method    | Returns         | Description                        |  \n|-----------|-----------------|------------------------------------|  \n| `toBytes` | `Vector<u8>`    | Copy bytes into a byte vector      |  \n| `toScalars` | `Vector<char>` | Decode into Unicode scalars        |  \n| `toChars` | `Vector<char>`  | Deprecated: one `char` per byte     |  \n  \n## Numeric Conversions  \n  \n`String::create` is overloaded for all numeric primitives (`i8` through  \n`f64`), plus `str`. Extension methods provide `.toString()` on every  \nprimitive type.  \n  \n## Example  \n  \n```ignis  \nimport Io from \"std::io\";  \n  \nfunction main(): i32 {  \n  let greeting: String = String::create(\"hello\");  \n  let world: str = \" world\";  \n  let msg: String = greeting.concat(world);  \n  \n  Io::println(msg);  \n  \n  // Trim whitespace and split on commas  \n  let csv: String = String::create(\"  a,b,c  \");  \n  let trimmed: String = csv.trimAsciiWhitespace();  \n  let parts: Vector<String> = trimmed.split(',');  \n  // parts: [\"a\", \"b\", \"c\"]  \n  \n  return 0;  \n}  \n```"
     },
     {
       "name": "std::types",
@@ -110,7 +125,7 @@
     },
     {
       "name": "std::vector",
-      "doc": "  \n# Vector Module  \n  \nGrowable contiguous array backed by `std::memory`.  \n  \n## Overview  \n  \n`Vector<T>` stores elements in a contiguous heap allocation and grows  \ncapacity geometrically (`x2`) when needed.  \n  \n- `length` is the number of initialized elements  \n- `capacity` is the number of elements that can be stored without reallocating  \n- `data` points to the first element (or `null` when empty)  \n  \n## Memory Layout  \n  \n```text  \n  Vector<T>  \n  ┌──────────────┐  \n  │ data ────────┼──────► ┌───┬───┬───┬───┬───┬───┬───┬───┐  \n  │ length: 5    │        │ 0 │ 1 │ 2 │ 3 │ 4 │   │   │   │  \n  │ capacity: 8  │        └───┴───┴───┴───┴───┴───┴───┴───┘  \n  └──────────────┘        ◄── initialized ──►◄─ reserved ─►  \n```  \n  \n## Growth Strategy  \n  \nWhen `push()` is called and `length == capacity`, the vector doubles its  \nbacking storage (or allocates 1 slot if currently empty):  \n  \n```text  \n  push() when length == capacity  \n  ┌──────────────────────────────────────────────────────────────────────┐  \n  │ old capacity = N                                                     │  \n  │ new capacity = max(1, N * 2)                                         │  \n  │ reallocate buffer to new capacity                                    │  \n  └──────────────────────────────────────────────────────────────────────┘  \n  \n  Example:  \n    cap=0 → push → cap=1  \n    cap=1 → push → cap=2  \n    cap=2 → push → cap=4  \n    cap=4 → push → cap=8  \n```  \n  \n## Higher-Order Methods  \n  \nVector provides callback-based operations for functional-style iteration,  \nfiltering, transformation, and aggregation:  \n  \n| Method       | Signature                                     | Description                           |  \n|------------- |-----------------------------------------------|---------------------------------------|  \n| `forEach`    | `(&T) -> void`                                | Iterate elements by immutable ref     |  \n| `forEachMut` | `(&mut T) -> void`                            | Iterate elements by mutable ref       |  \n| `filter`     | `(&T) -> boolean` → `Vector<T>`               | Keep matching elements                |  \n| `any`        | `(&T) -> boolean` → `boolean`                 | Short-circuit existential check       |  \n| `all`        | `(&T) -> boolean` → `boolean`                 | Short-circuit universal check         |  \n| `findIndex`  | `(&T) -> boolean` → `Option<u64>`             | Index of first match                  |  \n| `count`      | `(&T) -> boolean` → `u64`                     | Count matching elements               |  \n| `reduce`     | `(T, &T) -> T` → `Option<T>`                 | Fold without initial value            |  \n| `sort`       | `(&T, &T) -> i32`                             | In-place insertion sort               |  \n| `map<U>`     | `(&T) -> U` → `Vector<U>`                    | Transform each element                |  \n| `fold<U>`    | `U, (U, &T) -> U` → `U`                      | Fold with initial value               |  \n  \nAll callbacks are `@noescape`: the closure must not outlive the method call.  \n  \n## Safety Notes  \n  \nThis container performs manual memory management and raw pointer writes.  \nIt does not run element destructors automatically.  \n  \nThe vector implements `Drop` and will automatically release its backing  \nstorage when it goes out of scope.  \n  \n## Example  \n  \n```ignis  \nimport Io from \"std::io\";  \n  \nfunction main(): i32 {  \n  let mut values: Vector<i32> = Vector::new<i32>();  \n  values.push(10);  \n  values.push(20);  \n  values.push(30);  \n  \n  // Functional-style: double every even element, then sum  \n  let sum: i32 = values  \n    .filter((x: &i32): boolean -> { return *x % 2 == 0; })  \n    .map<i32>((x: &i32): i32 -> { return *x * 2; })  \n    .fold<i32>(0, (acc: i32, x: &i32): i32 -> { return acc + *x; });  \n  \n  // Vector is automatically dropped here  \n  return 0;  \n}  \n```"
+      "doc": "  \n# Vector Module  \n  \nGrowable contiguous array backed by `std::memory`.  \n  \n## Overview  \n  \n`Vector<T>` stores elements in a contiguous heap allocation and grows  \ncapacity geometrically (`x2`) when needed.  \n  \n- `length` is the number of initialized elements  \n- `capacity` is the number of elements that can be stored without reallocating  \n- `data` points to the first element (or `null` when empty)  \n  \n## Memory Layout  \n  \n```text  \n  Vector<T>  \n  ┌──────────────┐  \n  │ data ────────┼──────► ┌───┬───┬───┬───┬───┬───┬───┬───┐  \n  │ length: 5    │        │ 0 │ 1 │ 2 │ 3 │ 4 │   │   │   │  \n  │ capacity: 8  │        └───┴───┴───┴───┴───┴───┴───┴───┘  \n  └──────────────┘        ◄── initialized ──►◄─ reserved ─►  \n```  \n  \n## Growth Strategy  \n  \nWhen `push()` is called and `length == capacity`, the vector doubles its  \nbacking storage (or allocates 1 slot if currently empty):  \n  \n```text  \n  push() when length == capacity  \n  ┌──────────────────────────────────────────────────────────────────────┐  \n  │ old capacity = N                                                     │  \n  │ new capacity = max(1, N * 2)                                         │  \n  │ reallocate buffer to new capacity                                    │  \n  └──────────────────────────────────────────────────────────────────────┘  \n  \n  Example:  \n    cap=0 → push → cap=1  \n    cap=1 → push → cap=2  \n    cap=2 → push → cap=4  \n    cap=4 → push → cap=8  \n```  \n  \n## Higher-Order Methods  \n  \nVector provides callback-based operations for functional-style iteration,  \nfiltering, transformation, and aggregation:  \n  \n| Method       | Signature                                     | Description                           |  \n|------------- |-----------------------------------------------|---------------------------------------|  \n| `forEach`    | `(&T) -> void`                                | Iterate elements by immutable ref     |  \n| `forEachMut` | `(&mut T) -> void`                            | Iterate elements by mutable ref       |  \n| `filter`     | `(self, (&T) -> boolean)` → `Vector<T>`       | Keep matching elements, consuming     |  \n| `any`        | `(&T) -> boolean` → `boolean`                 | Short-circuit existential check       |  \n| `all`        | `(&T) -> boolean` → `boolean`                 | Short-circuit universal check         |  \n| `findIndex`  | `(&T) -> boolean` → `Option<u64>`             | Index of first match                  |  \n| `count`      | `(&T) -> boolean` → `u64`                     | Count matching elements               |  \n| `reduce`     | `(self, (T, &T) -> T)` → `Option<T>`         | Fold without initial value, consuming |  \n| `sort`       | `(&T, &T) -> i32`                             | In-place insertion sort               |  \n| `map<U>`     | `(&T) -> U` → `Vector<U>`                    | Transform each element                |  \n| `fold<U>`    | `U, (U, &T) -> U` → `U`                      | Fold with initial value               |  \n| `sorted`     | `(self, (&T, &T) -> i32)` → `Vector<T>`      | Sort and return the vector, consuming |  \n| `take`       | `(self, u64)` → `Vector<T>`                  | Keep the first `n` elements, consuming |  \n  \nAll callbacks are `@noescape`: the closure must not outlive the method call.  \n  \n`filter`, `reduce`, `sorted` and `take` consume the vector, so they are sound for  \nelement types that are not Copy (`String`). Clone the vector first when the original  \nis still needed afterwards.  \n  \n## Numeric Aggregates  \n  \nFree functions exported from `std::vector`, overloaded for `i8`, `i16`, `i32`, `i64`,  \n`u8`, `u16`, `u32`, `u64`, `f32` and `f64` (a `Vector<T>` method cannot bound `T` to  \nnumbers). They take the vector by reference: `sum(&values)`.  \n  \n| Function  | Result      | Empty vector |  \n|-----------|-------------|--------------|  \n| `sum`     | `T`         | `0`          |  \n| `product` | `T`         | `1`          |  \n| `min`     | `Option<T>` | `NONE`       |  \n| `max`     | `Option<T>` | `NONE`       |  \n| `average` | `Option<f64>` | `NONE`     |  \n  \n`sum` and `product` use ordinary arithmetic in `T`, so they follow its overflow  \nbehavior. `average` accumulates in an `f64`, so `i64`/`u64` inputs cannot overflow.  \n`min` and `max` compare with `<` and `>`: with `f64`/`f32` a `NaN` never replaces the  \ncurrent best, so a `NaN` first element is returned as is.  \n  \n## Safety Notes  \n  \nThis container performs manual memory management and raw pointer writes.  \nIt does not run element destructors automatically.  \n  \nThe vector implements `Drop` and will automatically release its backing  \nstorage when it goes out of scope.  \n  \n## Example  \n  \n```ignis  \nimport Io from \"std::io\";  \n  \nfunction main(): i32 {  \n  let mut values: Vector<i32> = Vector::new<i32>();  \n  values.push(10);  \n  values.push(20);  \n  values.push(30);  \n  \n  // Functional-style: double every even element, then sum  \n  let sum: i32 = values  \n    .filter((x: &i32): boolean -> { return *x % 2 == 0; })  \n    .map<i32>((x: &i32): i32 -> { return *x * 2; })  \n    .fold<i32>(0, (acc: i32, x: &i32): i32 -> { return acc + *x; });  \n  \n  // Vector is automatically dropped here  \n  return 0;  \n}  \n```"
     }
   ],
   "items": [
@@ -130,6 +145,496 @@
       "visibility": "private",
       "signature": "function add(a: i32, b: i32): i32",
       "doc": "Adds two numbers."
+    },
+    {
+      "module": "std::collections::bit_set",
+      "path": "std::collections::bit_set::BitSet",
+      "name": "BitSet",
+      "kind": "record",
+      "visibility": "public",
+      "signature": "record BitSet",
+      "doc": "Dense deterministic set for `u32` bit indexes.  \n  \n`BitSet` stores membership in little-endian `u64` words. It is intended for  \ncompiler-style dataflow and membership sets where ids are dense enough that a  \nbit-vector is simpler than a hash table.",
+      "members": [
+        {
+          "name": "words",
+          "kind": "field",
+          "signature": "words: Vector<u64>"
+        },
+        {
+          "name": "bitMask",
+          "kind": "method",
+          "signature": "static bitMask(bit: u32): u64"
+        },
+        {
+          "name": "init",
+          "kind": "method",
+          "signature": "static init(): BitSet",
+          "doc": "Compatibility alias for `BitSet::new()`."
+        },
+        {
+          "name": "new",
+          "kind": "method",
+          "signature": "static new(): BitSet",
+          "doc": "Creates an empty bit set."
+        },
+        {
+          "name": "wordIndex",
+          "kind": "method",
+          "signature": "static wordIndex(bit: u32): u64"
+        },
+        {
+          "name": "clear",
+          "kind": "method",
+          "signature": "clear(&mut self): void",
+          "doc": "Removes every bit from the set and releases the backing words."
+        },
+        {
+          "name": "contains",
+          "kind": "method",
+          "signature": "contains(&self, bit: u32): boolean",
+          "doc": "Returns whether `bit` is present in the set."
+        },
+        {
+          "name": "ensureWord",
+          "kind": "method",
+          "signature": "ensureWord(&mut self, wordIndex: u64): void"
+        },
+        {
+          "name": "insert",
+          "kind": "method",
+          "signature": "insert(&mut self, bit: u32): void",
+          "doc": "Adds `bit` to the set."
+        },
+        {
+          "name": "lengthWords",
+          "kind": "method",
+          "signature": "lengthWords(&self): u64",
+          "doc": "Returns the number of backing words currently allocated."
+        },
+        {
+          "name": "remove",
+          "kind": "method",
+          "signature": "remove(&mut self, bit: u32): void",
+          "doc": "Removes `bit` from the set when it is present."
+        }
+      ]
+    },
+    {
+      "module": "std::collections::bit_set",
+      "path": "std::collections::bit_set::WORD_BITS",
+      "name": "WORD_BITS",
+      "kind": "constant",
+      "visibility": "private",
+      "signature": "const WORD_BITS: u64"
+    },
+    {
+      "module": "std::collections::hash_map",
+      "path": "std::collections::hash_map::EMPTY_STATE",
+      "name": "EMPTY_STATE",
+      "kind": "constant",
+      "visibility": "private",
+      "signature": "const EMPTY_STATE: u8"
+    },
+    {
+      "module": "std::collections::hash_map",
+      "path": "std::collections::hash_map::Entry",
+      "name": "Entry",
+      "kind": "record",
+      "visibility": "public",
+      "signature": "record Entry<@owns K, @owns V>",
+      "doc": "A key/value pair taken out of a `HashMap`.  \n  \nProduced by `HashMap::intoEntries`.  \n  \n# Example  \n  \n```ignis  \nimport Entry, HashMap from \"std::collections\";  \n  \nlet mut map: HashMap<i32, i32> = HashMap::new<i32, i32>();  \nmap.insert(1, 10);  \nlet pairs: Vector<Entry<i32, i32>> = map.intoEntries();  \nlet first: i32 = pairs.get(0).unwrap().value;  \n```",
+      "members": [
+        {
+          "name": "key",
+          "kind": "field",
+          "signature": "key: K"
+        },
+        {
+          "name": "value",
+          "kind": "field",
+          "signature": "value: V"
+        }
+      ]
+    },
+    {
+      "module": "std::collections::hash_map",
+      "path": "std::collections::hash_map::Hash",
+      "name": "Hash",
+      "kind": "trait",
+      "visibility": "public",
+      "signature": "trait Hash",
+      "doc": "Hashing contract required by `HashMap` and `HashSet` keys.  \n  \nImplementations must write the same hash bytes for values that compare equal.  \nThe trait is local to collections so key types can implement it without  \nimporting the broader `std::hash::Hash` surface directly.",
+      "members": [
+        {
+          "name": "hash",
+          "kind": "method",
+          "signature": "hash(&self): void",
+          "doc": "Feeds a stable representation of `self` into the provided hasher."
+        }
+      ]
+    },
+    {
+      "module": "std::collections::hash_map",
+      "path": "std::collections::hash_map::HashMap",
+      "name": "HashMap",
+      "kind": "record",
+      "visibility": "public",
+      "signature": "record HashMap<@owns K, @owns V>",
+      "doc": "Deterministic open-addressed map from `K` to `V`.  \n  \nThis container owns both keys and values. Replacing or removing an entry  \ndrops the previous key/value exactly once.  \n  \nDeclared `Send` and `Sync` although it holds a raw pointer: the map  \nowns its heap buffers exclusively, so moving it moves the only handle to the  \nbuffers, and a shared reference only reads it. An instance is  \nSend or Sync only when `K` and `V` are.",
+      "members": [
+        {
+          "name": "states",
+          "kind": "field",
+          "signature": "states: *mut u8"
+        },
+        {
+          "name": "hashes",
+          "kind": "field",
+          "signature": "hashes: *mut u64"
+        },
+        {
+          "name": "keys",
+          "kind": "field",
+          "signature": "keys: *mut K"
+        },
+        {
+          "name": "values",
+          "kind": "field",
+          "signature": "values: *mut V"
+        },
+        {
+          "name": "length",
+          "kind": "field",
+          "signature": "length: u64"
+        },
+        {
+          "name": "capacity",
+          "kind": "field",
+          "signature": "capacity: u64"
+        },
+        {
+          "name": "tombstones",
+          "kind": "field",
+          "signature": "tombstones: u64"
+        },
+        {
+          "name": "init",
+          "kind": "method",
+          "signature": "static init(): HashMap<K, V>",
+          "doc": "Compatibility alias for `HashMap::new()`."
+        },
+        {
+          "name": "init",
+          "kind": "method",
+          "signature": "static init(capacity: u64): HashMap<K, V>",
+          "doc": "Compatibility alias for `HashMap::new(capacity)`."
+        },
+        {
+          "name": "new",
+          "kind": "method",
+          "signature": "static new(): HashMap<K, V>",
+          "doc": "Creates an empty map with no allocated buckets.  \n  \n# Example  \n  \n```ignis  \nimport HashMap from \"std::collections\";  \n  \nlet map: HashMap<i32, i32> = HashMap::new<i32, i32>();  \n```"
+        },
+        {
+          "name": "new",
+          "kind": "method",
+          "signature": "static new(capacity: u64): HashMap<K, V>",
+          "doc": "Creates an empty map with enough buckets for at least `capacity`  \nlogical entries at the current load-factor policy.  \n  \n# Example  \n  \n```ignis  \nimport HashMap from \"std::collections\";  \n  \nlet map: HashMap<i32, i32> = HashMap::new<i32, i32>(64);  \n```"
+        },
+        {
+          "name": "capacity",
+          "kind": "method",
+          "signature": "capacity(&self): u64",
+          "doc": "Returns the number of buckets currently allocated."
+        },
+        {
+          "name": "clear",
+          "kind": "method",
+          "signature": "clear(&mut self): void",
+          "doc": "Drops all occupied entries but keeps the bucket allocation for reuse.  \n  \n# Example  \n  \n```ignis  \nimport HashMap from \"std::collections\";  \n  \nlet mut map: HashMap<i32, i32> = HashMap::new<i32, i32>();  \nmap.insert(1, 10);  \nmap.clear();  \n```"
+        },
+        {
+          "name": "contains",
+          "kind": "method",
+          "signature": "contains(&self, key: &K): boolean",
+          "doc": "Returns `true` if `key` is present in the map.  \n  \nThis probes directly without materializing an intermediate `Option<&V>`.  \n  \n# Example  \n  \n```ignis  \nimport HashMap from \"std::collections\";  \n  \nlet mut map: HashMap<i32, i32> = HashMap::new<i32, i32>();  \nmap.insert(1, 10);  \nlet found: boolean = map.contains(&1);  \n```"
+        },
+        {
+          "name": "containsKey",
+          "kind": "method",
+          "signature": "containsKey(&self, key: &K): boolean",
+          "doc": "Compatibility alias for `contains`."
+        },
+        {
+          "name": "drop",
+          "kind": "method",
+          "signature": "drop(&mut self): void",
+          "doc": "Drops all entries and releases all backing storage."
+        },
+        {
+          "name": "entryKey",
+          "kind": "method",
+          "signature": "entryKey(&self, cursor: u64): &K",
+          "doc": "Returns the key for a cursor previously returned by the entry cursor API."
+        },
+        {
+          "name": "entryValue",
+          "kind": "method",
+          "signature": "entryValue(&self, cursor: u64): &V",
+          "doc": "Returns the value for a cursor previously returned by the entry cursor API."
+        },
+        {
+          "name": "findSlot",
+          "kind": "method",
+          "signature": "findSlot(&self, key: &K): Option<u64>",
+          "doc": "Returns the bucket holding `key`, if present."
+        },
+        {
+          "name": "firstEntryCursor",
+          "kind": "method",
+          "signature": "firstEntryCursor(&self): Option<u64>",
+          "doc": "Returns the first occupied entry cursor in deterministic bucket order.  \n  \nCursors are opaque bucket positions that remain valid until the map is  \nmutated. Callers can advance them with `nextEntryCursor` and read the  \npointed entry via `entryKey` / `entryValue`."
+        },
+        {
+          "name": "forEach",
+          "kind": "method",
+          "signature": "forEach(&self, f: (&K, &V) -> void): void",
+          "doc": "Calls `f` with a reference to every key and value, in bucket order.  \n  \nThe order is unspecified and may change when the map grows.  \n  \n# Example  \n  \n```ignis  \nimport HashMap from \"std::collections\";  \n  \nlet mut map: HashMap<i32, i32> = HashMap::new<i32, i32>();  \nmap.insert(1, 10);  \nmap.insert(2, 20);  \n  \nlet mut total: i32 = 0;  \nmap.forEach((key: &i32, value: &i32): void -> {  \n  total += *value;  \n});  \n```"
+        },
+        {
+          "name": "freeStorage",
+          "kind": "method",
+          "signature": "freeStorage(&mut self): void",
+          "doc": "Releases raw storage buffers and resets logical counters."
+        },
+        {
+          "name": "get",
+          "kind": "method",
+          "signature": "get(&self, key: &K): Option<&V>",
+          "doc": "Returns an immutable reference to the value for `key`, if present.  \n  \n# Example  \n  \n```ignis  \nimport HashMap from \"std::collections\";  \n  \nlet mut map: HashMap<i32, i32> = HashMap::new<i32, i32>();  \nmap.insert(7, 99);  \nlet value: Option<&i32> = map.get(&7);  \n```"
+        },
+        {
+          "name": "getMut",
+          "kind": "method",
+          "signature": "getMut(&mut self, key: &K): Option<&mut V>",
+          "doc": "Returns a mutable reference to the value for `key`, if present.  \n  \n# Example  \n  \n```ignis  \nimport HashMap from \"std::collections\";  \n  \nlet mut map: HashMap<i32, i32> = HashMap::new<i32, i32>();  \nmap.insert(7, 99);  \nlet value: Option<&mut i32> = map.getMut(&7);  \n```"
+        },
+        {
+          "name": "getOrInsert",
+          "kind": "method",
+          "signature": "getOrInsert(&mut self, key: K, default: V): &mut V",
+          "doc": "Returns a mutable reference to the value for `key`, inserting `default`  \nfirst when `key` is absent.  \n  \nWhen the key is present, `key` and `default` are dropped and the stored  \nvalue is returned untouched. The reference is invalidated by any other  \nmutation of the map.  \n  \n# Example  \n  \n```ignis  \nimport HashMap from \"std::collections\";  \n  \nlet mut counts: HashMap<i32, i32> = HashMap::new<i32, i32>();  \nlet count: &mut i32 = counts.getOrInsert(7, 0);  \ncount += 1;  \n```"
+        },
+        {
+          "name": "insert",
+          "kind": "method",
+          "signature": "insert(&mut self, key: K, value: V): Option<V>",
+          "doc": "Inserts or replaces the value for `key`.  \n  \nReturns:  \n- `Option::NONE` when the key was not present  \n- `Option::SOME(previous)` when an existing value was replaced  \n  \n# Example  \n  \n```ignis  \nimport HashMap from \"std::collections\";  \n  \nlet mut map: HashMap<i32, i32> = HashMap::new<i32, i32>();  \nlet inserted: Option<i32> = map.insert(1, 10); // NONE  \nlet replaced: Option<i32> = map.insert(1, 20); // SOME(10)  \n```"
+        },
+        {
+          "name": "intoEntries",
+          "kind": "method",
+          "signature": "intoEntries(self): Vector<Entry<K, V>>",
+          "doc": "Consumes the map and returns every key/value pair, in bucket order.  \n  \nKeys and values are moved, not copied, so this works for any `K` and `V`  \nand each is dropped exactly once, by whoever owns the returned vector.  \nThe order is unspecified and may change when the map grows.  \n  \n# Example  \n  \n```ignis  \nimport Entry, HashMap from \"std::collections\";  \n  \nlet mut map: HashMap<i32, i32> = HashMap::new<i32, i32>();  \nmap.insert(1, 10);  \nmap.insert(2, 20);  \n  \nlet mut pairs: Vector<Entry<i32, i32>> = map.intoEntries();  \npairs.sort((a: &Entry<i32, i32>, b: &Entry<i32, i32>): i32 -> { return a.key - b.key; });  \n```"
+        },
+        {
+          "name": "isEmpty",
+          "kind": "method",
+          "signature": "isEmpty(&self): boolean",
+          "doc": "Returns `true` when the map contains no occupied entries."
+        },
+        {
+          "name": "length",
+          "kind": "method",
+          "signature": "length(&self): u64",
+          "doc": "Returns the number of occupied entries currently stored."
+        },
+        {
+          "name": "nextEntryCursor",
+          "kind": "method",
+          "signature": "nextEntryCursor(&self, cursor: u64): Option<u64>",
+          "doc": "Returns the next occupied entry cursor after `cursor`, if any."
+        },
+        {
+          "name": "rehash",
+          "kind": "method",
+          "signature": "rehash(&mut self, newCapacity: u64): void",
+          "doc": "Rebuilds the table into a new bucket array."
+        },
+        {
+          "name": "remove",
+          "kind": "method",
+          "signature": "remove(&mut self, key: &K): Option<V>",
+          "doc": "Removes `key` from the map and returns its previous value, if present.  \n  \nRemoval leaves a tombstone bucket behind so probe chains remain valid.  \n  \n# Example  \n  \n```ignis  \nimport HashMap from \"std::collections\";  \n  \nlet mut map: HashMap<i32, i32> = HashMap::new<i32, i32>();  \nmap.insert(1, 10);  \nlet removed: Option<i32> = map.remove(&1);  \n```"
+        },
+        {
+          "name": "reserve",
+          "kind": "method",
+          "signature": "reserve(&mut self, additional: u64): void",
+          "doc": "Ensures enough buckets exist to insert `additional` more entries without  \nviolating the current load-factor policy.  \n  \n# Example  \n  \n```ignis  \nimport HashMap from \"std::collections\";  \n  \nlet mut map: HashMap<i32, i32> = HashMap::new<i32, i32>();  \nmap.reserve(32);  \n```"
+        }
+      ]
+    },
+    {
+      "module": "std::collections::hash_map",
+      "path": "std::collections::hash_map::INITIAL_BUCKET_CAPACITY",
+      "name": "INITIAL_BUCKET_CAPACITY",
+      "kind": "constant",
+      "visibility": "private",
+      "signature": "const INITIAL_BUCKET_CAPACITY: u64"
+    },
+    {
+      "module": "std::collections::hash_map",
+      "path": "std::collections::hash_map::MAX_LOAD_PERCENT",
+      "name": "MAX_LOAD_PERCENT",
+      "kind": "constant",
+      "visibility": "private",
+      "signature": "const MAX_LOAD_PERCENT: u64"
+    },
+    {
+      "module": "std::collections::hash_map",
+      "path": "std::collections::hash_map::OCCUPIED_STATE",
+      "name": "OCCUPIED_STATE",
+      "kind": "constant",
+      "visibility": "private",
+      "signature": "const OCCUPIED_STATE: u8"
+    },
+    {
+      "module": "std::collections::hash_map",
+      "path": "std::collections::hash_map::TOMBSTONE_STATE",
+      "name": "TOMBSTONE_STATE",
+      "kind": "constant",
+      "visibility": "private",
+      "signature": "const TOMBSTONE_STATE: u8"
+    },
+    {
+      "module": "std::collections::hash_map",
+      "path": "std::collections::hash_map::__closure_thunk_0",
+      "name": "__closure_thunk_0",
+      "kind": "function",
+      "visibility": "private",
+      "signature": "function __closure_thunk_0(__closure_env_0: *mut u8, entryKey: &K, entryValue: &V): void"
+    },
+    {
+      "module": "std::collections::hash_map",
+      "path": "std::collections::hash_map::__hashMapStorageBytes",
+      "name": "__hashMapStorageBytes",
+      "kind": "function",
+      "visibility": "private",
+      "signature": "function __hashMapStorageBytes<T>(count: u64): u64",
+      "doc": "Computes how many bytes must be reserved to store `count` elements of `T`.  \n  \nZero-sized element types still reserve one byte so pointer storage remains  \nnon-null and addressable by the implementation."
+    },
+    {
+      "module": "std::collections::hash_map",
+      "path": "std::collections::hash_map::entries",
+      "name": "entries",
+      "kind": "function",
+      "visibility": "public",
+      "signature": "function entries<K, V>(map: &HashMap<K, V>): Vector<Entry<K, V>>",
+      "doc": "Copies every pair of `map` into a `Vector<Entry<K, V>>`, leaving the map  \nunchanged.  \n  \nOnly Copy keys and values can be copied out of a borrowed map; use  \n`intoEntries()` to move the pairs out of any map. The order is the map's  \nbucket order, which is unspecified.  \n  \n# Example  \n  \n```ignis  \n  \nlet mut counts: HashMap<i32, i32> = HashMap::new<i32, i32>();  \ncounts.insert(7, 2);  \nlet pairs: Vector<Entry<i32, i32>> = entries(&counts);  // one Entry { 7, 2 }  \n```"
+    },
+    {
+      "module": "std::collections::hash_set",
+      "path": "std::collections::hash_set::HashSet",
+      "name": "HashSet",
+      "kind": "record",
+      "visibility": "public",
+      "signature": "record HashSet<@owns T>",
+      "doc": "Deterministic set of unique values of type `T`.",
+      "members": [
+        {
+          "name": "map",
+          "kind": "field",
+          "signature": "map: HashMap<T, HashSetMarker>"
+        },
+        {
+          "name": "init",
+          "kind": "method",
+          "signature": "static init(): HashSet<T>",
+          "doc": "Compatibility alias for `HashSet::new()`."
+        },
+        {
+          "name": "init",
+          "kind": "method",
+          "signature": "static init(capacity: u64): HashSet<T>",
+          "doc": "Compatibility alias for `HashSet::new(capacity)`."
+        },
+        {
+          "name": "new",
+          "kind": "method",
+          "signature": "static new(): HashSet<T>",
+          "doc": "Creates an empty set with no allocated buckets.  \n  \n# Example  \n  \n```ignis  \nimport HashSet from \"std::collections\";  \n  \nlet set: HashSet<i32> = HashSet::new<i32>();  \n```"
+        },
+        {
+          "name": "new",
+          "kind": "method",
+          "signature": "static new(capacity: u64): HashSet<T>",
+          "doc": "Creates an empty set with enough buckets for at least `capacity`  \nlogical elements under the current load-factor policy.  \n  \n# Example  \n  \n```ignis  \nimport HashSet from \"std::collections\";  \n  \nlet set: HashSet<i32> = HashSet::new<i32>(64);  \n```"
+        },
+        {
+          "name": "capacity",
+          "kind": "method",
+          "signature": "capacity(&self): u64",
+          "doc": "Returns the number of buckets currently allocated by the backing map."
+        },
+        {
+          "name": "clear",
+          "kind": "method",
+          "signature": "clear(&mut self): void",
+          "doc": "Removes all values while preserving the current bucket allocation.  \n  \n# Example  \n  \n```ignis  \nimport HashSet from \"std::collections\";  \n  \nlet mut set: HashSet<i32> = HashSet::new<i32>();  \nset.insert(1);  \nset.clear();  \n```"
+        },
+        {
+          "name": "contains",
+          "kind": "method",
+          "signature": "contains(&self, value: &T): boolean",
+          "doc": "Returns `true` if `value` is already present.  \n  \n# Example  \n  \n```ignis  \nimport HashSet from \"std::collections\";  \n  \nlet mut set: HashSet<i32> = HashSet::new<i32>();  \nset.insert(7);  \nlet found: boolean = set.contains(&7);  \n```"
+        },
+        {
+          "name": "drop",
+          "kind": "method",
+          "signature": "drop(&mut self): void",
+          "doc": "Drops all values and releases backing storage."
+        },
+        {
+          "name": "insert",
+          "kind": "method",
+          "signature": "insert(&mut self, value: T): boolean",
+          "doc": "Inserts `value` if absent.  \n  \nReturns `true` when the value was newly inserted and `false` when it was  \nalready present.  \n  \n# Example  \n  \n```ignis  \nimport HashSet from \"std::collections\";  \n  \nlet mut set: HashSet<i32> = HashSet::new<i32>();  \nlet first: boolean = set.insert(7);  // true  \nlet second: boolean = set.insert(7); // false  \n```"
+        },
+        {
+          "name": "isEmpty",
+          "kind": "method",
+          "signature": "isEmpty(&self): boolean",
+          "doc": "Returns `true` when the set contains no elements."
+        },
+        {
+          "name": "length",
+          "kind": "method",
+          "signature": "length(&self): u64",
+          "doc": "Returns the number of stored elements."
+        },
+        {
+          "name": "remove",
+          "kind": "method",
+          "signature": "remove(&mut self, value: &T): boolean",
+          "doc": "Removes `value` from the set.  \n  \nReturns `true` when the value existed and `false` otherwise.  \n  \n# Example  \n  \n```ignis  \nimport HashSet from \"std::collections\";  \n  \nlet mut set: HashSet<i32> = HashSet::new<i32>();  \nset.insert(7);  \nlet removed: boolean = set.remove(&7);  \n```"
+        },
+        {
+          "name": "reserve",
+          "kind": "method",
+          "signature": "reserve(&mut self, additional: u64): void",
+          "doc": "Ensures the set can accommodate `additional` more elements without  \nimmediate growth.  \n  \n# Example  \n  \n```ignis  \nimport HashSet from \"std::collections\";  \n  \nlet mut set: HashSet<i32> = HashSet::new<i32>();  \nset.reserve(32);  \n```"
+        }
+      ]
+    },
+    {
+      "module": "std::collections::hash_set",
+      "path": "std::collections::hash_set::HashSetMarker",
+      "name": "HashSetMarker",
+      "kind": "record",
+      "visibility": "public",
+      "signature": "record HashSetMarker",
+      "doc": "Zero-sized marker stored as the internal value payload of `HashSet`.  \n  \nThis is exported so low-level tests and examples can inspect its layout,  \nbut normal code should treat it as an implementation detail."
     },
     {
       "module": "std::format::display",
@@ -5493,6 +5998,14 @@
     },
     {
       "module": "std::number",
+      "path": "std::number::NUMBER_F32_MAX",
+      "name": "NUMBER_F32_MAX",
+      "kind": "constant",
+      "visibility": "private",
+      "signature": "const NUMBER_F32_MAX: f64"
+    },
+    {
+      "module": "std::number",
       "path": "std::number::Number",
       "name": "Number",
       "kind": "namespace",
@@ -5555,6 +6068,167 @@
       "doc": "Returns the absolute value of an `f64`.  \n  \n# Example  \n  \n```ignis  \n  \nlet x: f64 = Number::abs(-3.5);  \n```"
     },
     {
+      "module": "std::number",
+      "path": "std::number::Number::parse",
+      "name": "parse",
+      "kind": "function",
+      "visibility": "private",
+      "signature": "function parse<T>(text: str): Result<T, ParseError>",
+      "doc": "Parses all of `text` as a `T`.  \n  \n# Example  \n  \n```ignis  \n  \nlet value: Result<i32, ParseError> = Number::parse<i32>(\"538\");  // OK(538)  \nlet wrong: Result<u8, ParseError> = Number::parse<u8>(\"300\");    // ERROR(OUT_OF_RANGE)  \n```"
+    },
+    {
+      "module": "std::number",
+      "path": "std::number::Number::parse",
+      "name": "parse",
+      "kind": "function",
+      "visibility": "private",
+      "signature": "function parse<T>(digit: char): Result<T, ParseError>",
+      "doc": "Parses a single character as a `T`: `'7'` is the number 7, not its  \ncharacter code.  \n  \n# Example  \n  \n```ignis  \n  \nlet digit: Result<i32, ParseError> = Number::parse<i32>('7');  // OK(7)  \n```"
+    },
+    {
+      "module": "std::number",
+      "path": "std::number::NumberMagnitude",
+      "name": "NumberMagnitude",
+      "kind": "record",
+      "visibility": "private",
+      "signature": "record NumberMagnitude",
+      "doc": "A strict decimal integer split into its sign and magnitude.",
+      "members": [
+        {
+          "name": "negative",
+          "kind": "field",
+          "signature": "negative: boolean"
+        },
+        {
+          "name": "magnitude",
+          "kind": "field",
+          "signature": "magnitude: u64"
+        }
+      ]
+    },
+    {
+      "module": "std::number",
+      "path": "std::number::Parse",
+      "name": "Parse",
+      "kind": "trait",
+      "visibility": "public",
+      "signature": "trait Parse",
+      "doc": "A type that can be read from its decimal text.  \n  \nThe standard library implements it for every integer type and for `f32`  \nand `f64`; `Number::parse<T>` and `String::parse<T>` call it.",
+      "members": [
+        {
+          "name": "parse",
+          "kind": "method",
+          "signature": "static parse(text: str): Result<Self, ParseError>",
+          "doc": "Parses all of `text` as a `Self`, or reports why it cannot."
+        }
+      ]
+    },
+    {
+      "module": "std::number",
+      "path": "std::number::ParseError",
+      "name": "ParseError",
+      "kind": "enum",
+      "visibility": "public",
+      "signature": "enum ParseError",
+      "doc": "Why `Parse::parse` rejected a text.",
+      "members": [
+        {
+          "name": "EMPTY",
+          "kind": "variant",
+          "signature": "EMPTY"
+        },
+        {
+          "name": "INVALID_CHARACTER",
+          "kind": "variant",
+          "signature": "INVALID_CHARACTER(u64)"
+        },
+        {
+          "name": "OUT_OF_RANGE",
+          "kind": "variant",
+          "signature": "OUT_OF_RANGE"
+        }
+      ]
+    },
+    {
+      "module": "std::number",
+      "path": "std::number::__number_libc",
+      "name": "__number_libc",
+      "kind": "namespace",
+      "visibility": "public",
+      "signature": "namespace __number_libc"
+    },
+    {
+      "module": "std::number",
+      "path": "std::number::__number_libc::strtod",
+      "name": "strtod",
+      "kind": "function",
+      "visibility": "private",
+      "signature": "function strtod(text: *u8, end: *mut *mut u8): f64",
+      "doc": "C `strtod`; converts the longest decimal prefix of `text` to a double."
+    },
+    {
+      "module": "std::number",
+      "path": "std::number::numberDigitsEnd",
+      "name": "numberDigitsEnd",
+      "kind": "function",
+      "visibility": "private",
+      "signature": "function numberDigitsEnd(bytes: u8[], start: u64): u64",
+      "doc": "The index just past a run of decimal digits starting at `start`."
+    },
+    {
+      "module": "std::number",
+      "path": "std::number::numberFloatSyntaxError",
+      "name": "numberFloatSyntaxError",
+      "kind": "function",
+      "visibility": "private",
+      "signature": "function numberFloatSyntaxError(bytes: u8[]): Option<u64>",
+      "doc": "The offset where `bytes` stops matching  \n`[+-]?[0-9]+(\\.[0-9]+)?([eE][+-]?[0-9]+)?`, or `NONE` when all of it does."
+    },
+    {
+      "module": "std::number",
+      "path": "std::number::numberIsDigit",
+      "name": "numberIsDigit",
+      "kind": "function",
+      "visibility": "private",
+      "signature": "function numberIsDigit(byte: u8): boolean"
+    },
+    {
+      "module": "std::number",
+      "path": "std::number::numberParseFloat",
+      "name": "numberParseFloat",
+      "kind": "function",
+      "visibility": "private",
+      "signature": "function numberParseFloat(text: str): Result<f64, ParseError>",
+      "doc": "Strict decimal floating-point parse, rounded by C `strtod`. A value too  \nlarge for `f64` is out of range; one too small rounds toward zero."
+    },
+    {
+      "module": "std::number",
+      "path": "std::number::numberParseMagnitude",
+      "name": "numberParseMagnitude",
+      "kind": "function",
+      "visibility": "private",
+      "signature": "function numberParseMagnitude(text: str, allowMinus: boolean, positiveLimit: u64, negativeLimit: u64): Result<NumberMagnitude, ParseError>",
+      "doc": "Reads `[+-]?[0-9]+` covering all of `text`, without `-` unless  \n`allowMinus`. The magnitude may not exceed `positiveLimit`, or  \n`negativeLimit` after a `-`. A malformed text is reported before a value  \nout of range."
+    },
+    {
+      "module": "std::number",
+      "path": "std::number::numberParseSigned",
+      "name": "numberParseSigned",
+      "kind": "function",
+      "visibility": "private",
+      "signature": "function numberParseSigned(text: str, maximum: u64): Result<i64, ParseError>",
+      "doc": "Strict signed parse whose range is `-(maximum + 1)..=maximum`."
+    },
+    {
+      "module": "std::number",
+      "path": "std::number::numberParseUnsigned",
+      "name": "numberParseUnsigned",
+      "kind": "function",
+      "visibility": "private",
+      "signature": "function numberParseUnsigned(text: str, maximum: u64): Result<u64, ParseError>",
+      "doc": "Strict unsigned parse whose range is `0..=maximum`."
+    },
+    {
       "module": "std::option",
       "path": "std::option::Option",
       "name": "Option",
@@ -5590,6 +6264,12 @@
           "kind": "method",
           "signature": "asRef(&self): Option<&S>",
           "doc": "Borrows the contained value, leaving the option usable.  \n  \nObserves through `&self`, so the receiver is neither moved nor consumed. The  \npayload is *not* copied: the returned `Option<&S>` points into this option, which  \nmust outlive it.  \n  \nUse this to read an owning payload without giving it away, where a consuming  \ncombinator would take the whole option.  \n  \n# Example  \n  \n```ignis  \n  \nlet held: Option<String> = Option::SOME(String::create(\"alpha\"));  \n  \nlet length: u64 = match (held.asRef()) {  \n  Option::SOME(text) -> text.length(),  \n  Option::NONE -> 0,  \n};  \n  \n// `held` is still usable here.  \n```"
+        },
+        {
+          "name": "expect",
+          "kind": "method",
+          "signature": "expect(self, message: str): S",
+          "doc": "Extracts the contained value, panicking with `message` if `NONE`.  \n  \nThe panic names the caller's location and adds the option type:  \n`<message>: called expect() on NONE (Option<i32>)`.  \n  \n# Example  \n  \n```ignis  \n  \nlet port: Option<i32> = Option::NONE;  \n// port.expect(\"missing port\");  \n// panic at <file>:<line>:<column>: missing port: called expect() on NONE (Option<i32>)  \n```"
         },
         {
           "name": "filter",
@@ -5631,7 +6311,7 @@
           "name": "unwrap",
           "kind": "method",
           "signature": "unwrap(self): S",
-          "doc": "Extracts the contained value, panicking if `NONE`.  \n  \nConsumes the option: the receiver is moved and cannot be used again.  \n  \n# Panics  \n  \nPanics with `\"Option is None\"` if the option is `NONE`.  \n  \n# Example  \n  \n```ignis  \n  \nlet x: Option<i32> = Option::SOME(42);  \nlet val: i32 = x.unwrap();  // 42  \n  \nlet y: Option<i32> = Option::NONE;  \n// y.unwrap();  // PANIC: \"Option is None\"  \n```"
+          "doc": "Extracts the contained value, panicking if `NONE`.  \n  \nConsumes the option: the receiver is moved and cannot be used again.  \n  \n# Panics  \n  \nPanics if the option is `NONE`, naming the caller's location and the  \noption type: `called unwrap() on NONE (Option<i32>)`.  \n  \n# Example  \n  \n```ignis  \n  \nlet x: Option<i32> = Option::SOME(42);  \nlet val: i32 = x.unwrap();  // 42  \n  \nlet y: Option<i32> = Option::NONE;  \n// y.unwrap();  // panic at <file>:<line>:<column>: called unwrap() on NONE (Option<i32>)  \n```"
         },
         {
           "name": "unwrapOr",
@@ -5748,6 +6428,12 @@
           "doc": "Borrows both payloads, leaving the result usable.  \n  \nObserves through `&self`, so the receiver is neither moved nor consumed. Nothing is  \ncopied: the returned `Result<&T, &E>` points into this result, which must outlive  \nit. Matching it reaches the `OK` value and the error alike, which is why there is  \nno separate error-only borrow — `std::result` deliberately depends on no other  \nmodule, and an `Option<&E>` accessor would make it depend on `std::option`.  \n  \n# Example  \n  \n```ignis  \n  \nlet outcome: Result<String, String> = Result::OK(String::create(\"alpha\"));  \n  \nlet length: u64 = match (outcome.asRef()) {  \n  Result::OK(value) -> value.length(),  \n  Result::ERROR(error) -> error.length(),  \n};  \n  \n// `outcome` is still usable here.  \n```"
         },
         {
+          "name": "expect",
+          "kind": "method",
+          "signature": "expect(self, message: str): T",
+          "doc": "Extracts the `OK` value, panicking with `message` if `ERROR`.  \n  \nThe panic names the caller's location and adds the error value and the  \nresult type: `<message>: called expect() on ERROR(\"bad\") (Result<i32, str>)`.  \n  \n# Example  \n  \n```ignis  \n  \nlet y: Result<i32, str> = Result::ERROR(\"bad\");  \n// y.expect(\"reading the port\");  \n// panic at <file>:<line>:<column>: reading the port: called expect() on ERROR(\"bad\") (Result<i32, str>)  \n```"
+        },
+        {
           "name": "inspect",
           "kind": "method",
           "signature": "inspect(self, f: (&T) -> void): Result<T, E>",
@@ -5793,13 +6479,13 @@
           "name": "unwrap",
           "kind": "method",
           "signature": "unwrap(self): T",
-          "doc": "Extracts the `OK` value, panicking if `ERROR`.  \n  \nConsumes the result: the receiver is moved and cannot be used again.  \n  \n# Panics  \n  \nPanics with `\"Result is an error\"` if the result is `ERROR`.  \n  \n# Example  \n  \n```ignis  \n  \nlet x: Result<i32, str> = Result::OK(42);  \nlet val: i32 = x.unwrap();  // 42  \n  \nlet y: Result<i32, str> = Result::ERROR(\"bad\");  \n// y.unwrap();  // PANIC: \"Result is an error\"  \n```"
+          "doc": "Extracts the `OK` value, panicking if `ERROR`.  \n  \nConsumes the result: the receiver is moved and cannot be used again.  \n  \n# Panics  \n  \nPanics if the result is `ERROR`, naming the caller's location, the error  \nvalue and the result type:  \n`called unwrap() on ERROR(\"bad\") (Result<i32, str>)`.  \n  \n# Example  \n  \n```ignis  \n  \nlet x: Result<i32, str> = Result::OK(42);  \nlet val: i32 = x.unwrap();  // 42  \n  \nlet y: Result<i32, str> = Result::ERROR(\"bad\");  \n// y.unwrap();  // panic at <file>:<line>:<column>: called unwrap() on ERROR(\"bad\") (Result<i32, str>)  \n```"
         },
         {
           "name": "unwrapErr",
           "kind": "method",
           "signature": "unwrapErr(self): E",
-          "doc": "Extracts the `ERROR` value, panicking if `OK`.  \n  \nConsumes the result: the receiver is moved and cannot be used again.  \n  \n# Panics  \n  \nPanics with `\"Result is an OK\"` if the result is `OK`.  \n  \n# Example  \n  \n```ignis  \n  \nlet x: Result<i32, str> = Result::ERROR(\"bad input\");  \nlet err: str = x.unwrapErr();  // \"bad input\"  \n  \nlet y: Result<i32, str> = Result::OK(42);  \n// y.unwrapErr();  // PANIC: \"Result is an OK\"  \n```"
+          "doc": "Extracts the `ERROR` value, panicking if `OK`.  \n  \nConsumes the result: the receiver is moved and cannot be used again.  \n  \n# Panics  \n  \nPanics if the result is `OK`, naming the caller's location, the `OK`  \nvalue and the result type: `called unwrapErr() on OK(42) (Result<i32, str>)`.  \n  \n# Example  \n  \n```ignis  \n  \nlet x: Result<i32, str> = Result::ERROR(\"bad input\");  \nlet err: str = x.unwrapErr();  // \"bad input\"  \n  \nlet y: Result<i32, str> = Result::OK(42);  \n// y.unwrapErr();  // panic at <file>:<line>:<column>: called unwrapErr() on OK(42) (Result<i32, str>)  \n```"
         },
         {
           "name": "unwrapOr",
@@ -6208,10 +6894,34 @@
           "doc": "Replaces the contents with the `%g` rendering of `value`.  \n  \nThe buffer must already hold `FLOAT_TEXT_CAPACITY` bytes. `%g` is left to  \nlibc rather than reimplemented, because its six-significant-digit rounding  \nis over the exact value of the double and needs exact decimal arithmetic."
         },
         {
+          "name": "find",
+          "kind": "method",
+          "signature": "find(&self, predicate: (char) -> boolean): Option<u64>",
+          "doc": "Returns the byte offset of the first Unicode scalar matching  \n`predicate`, or `Option::NONE` if none matches.  \n  \nInvalid UTF-8 bytes reach `predicate` as U+FFFD, one byte at a time.  \n  \n# Example  \n  \n```ignis  \n  \nlet s: String = String::create(\"año nuevo\");  \nlet space: Option<u64> = s.find((c: char): boolean -> { return c == ' '; });  \n// space == Option::SOME(4), a byte offset: 'ñ' takes two bytes  \n```"
+        },
+        {
+          "name": "find",
+          "kind": "method",
+          "signature": "find(&self, target: char): Option<u64>",
+          "doc": "Returns the byte offset of the first occurrence of `target`, or  \n`Option::NONE` if the string does not contain it.  \n  \n# Example  \n  \n```ignis  \n  \nlet s: String = String::create(\"key=value\");  \nlet equals: Option<u64> = s.find('=');  // Option::SOME(3)  \n```"
+        },
+        {
           "name": "findByte",
           "kind": "method",
           "signature": "findByte(&self, predicate: (u8) -> boolean): Option<u64>",
           "doc": "Returns the byte index of the first byte for which `predicate`  \nreturns `true`, or `Option::NONE` if no byte matches.  \n  \nShort-circuits: stops scanning at the first match.  \n  \n# Arguments  \n  \n* `predicate` - Callback that receives a byte and returns `true`  \n  to indicate a match.  \n  \n# Returns  \n  \n`Option::SOME(index)` for the first matching byte, or `Option::NONE`.  \n  \n# Example  \n  \n```ignis  \n  \nlet s: String = String::create(\"hello world\");  \n  \n// Find the first space (byte 32)  \nlet idx: Option<u64> = s.findByte((b: u8): boolean -> { return b == 32; });  \n// idx == Option::SOME(5)  \n  \n// Find a byte that doesn't exist  \nlet missing: Option<u64> = s.findByte((b: u8): boolean -> { return b == 0; });  \n// missing == Option::NONE  \n```"
+        },
+        {
+          "name": "findLast",
+          "kind": "method",
+          "signature": "findLast(&self, predicate: (char) -> boolean): Option<u64>",
+          "doc": "Returns the byte offset of the last Unicode scalar matching  \n`predicate`, or `Option::NONE` if none matches.  \n  \nInvalid UTF-8 bytes reach `predicate` as U+FFFD, one byte at a time."
+        },
+        {
+          "name": "findLast",
+          "kind": "method",
+          "signature": "findLast(&self, target: char): Option<u64>",
+          "doc": "Returns the byte offset of the last occurrence of `target`, or  \n`Option::NONE` if the string does not contain it.  \n  \n# Example  \n  \n```ignis  \n  \nlet s: String = String::create(\"/usr/local/bin\");  \nlet slash: Option<u64> = s.findLast('/');  // Option::SOME(10)  \n```"
         },
         {
           "name": "findLastByte",
@@ -6276,7 +6986,7 @@
           "name": "lines",
           "kind": "method",
           "signature": "lines(&self): Vector<String>",
-          "doc": "Splits the string into owned lines without the trailing `\\n` byte."
+          "doc": "Splits the string into owned lines.  \n  \nA line ends at `\\n`, and a `\\r` right before that `\\n` is not part of the  \nline, so `\"a\\r\\nb\"` has the lines `a` and `b`. Text after the last `\\n`  \nis a line only when it is not empty: the empty line after a final `\\n` is  \ndropped, while empty lines elsewhere stay.  \n  \n- `\"\"` has no lines.  \n- `\"\\n\"` has one empty line.  \n- `\"a\"` has the line `a`.  \n- `\"a\\nb\\n\"` and `\"a\\r\\nb\"` have the lines `a` and `b`.  \n- `\"a\\n\\nb\"` has the lines `a`, an empty line and `b`.  \n- A `\\r` that is not followed by `\\n` stays in its line: `\"a\\r\"` has the  \n  line `a\\r`."
         },
         {
           "name": "map",
@@ -6289,6 +6999,12 @@
           "kind": "method",
           "signature": "mapBytes(&self, mapper: (u8) -> u8): String",
           "doc": "Maps each byte through `mapper` and returns a new String."
+        },
+        {
+          "name": "parse",
+          "kind": "method",
+          "signature": "parse(&self): Result<T, ParseError>",
+          "doc": "Parses the whole string as a `T`, such as an integer or a float.  \n  \nThe text must be exactly the number: surrounding whitespace, including  \na `\\r` left by `lines()` on a CRLF file, is an invalid character.  \n  \n# Example  \n  \n```ignis  \n  \nlet line: String = String::create(\"538\");  \nlet value: Result<i32, ParseError> = line.parse<i32>();  // OK(538)  \nlet small: Result<u8, ParseError> = line.parse<u8>();    // ERROR(OUT_OF_RANGE)  \n```"
         },
         {
           "name": "push",
@@ -6333,10 +7049,28 @@
           "doc": "Ensures room for `additional` more bytes plus the NUL terminator."
         },
         {
+          "name": "scalarAt",
+          "kind": "method",
+          "signature": "scalarAt(&self, index: u64, outEnd: &mut u64): char",
+          "doc": "Decodes the Unicode scalar at byte `index` and writes the byte offset  \nafter it, which is always past `index`. An invalid UTF-8 byte decodes  \nas U+FFFD and spans one byte."
+        },
+        {
+          "name": "split",
+          "kind": "method",
+          "signature": "split(&self, predicate: (char) -> boolean): Vector<String>",
+          "doc": "Splits the string at every decoded UTF-8 scalar for which `predicate`  \nreturns `true`.  \n  \nThe matching scalars are not included in the segments. Adjacent  \nseparators produce empty strings, a trailing separator produces a  \ntrailing empty string, and an empty string yields one empty segment.  \nInvalid UTF-8 bytes reach `predicate` as U+FFFD, one byte at a time.  \n  \n# Example  \n  \n```ignis  \n  \nlet text: String = String::create(\"a b\\tc\");  \nlet words: Vector<String> = text.split((c: char): boolean -> {  \n  return c == ' ' || c == '\\t';  \n});  \n// words: [\"a\", \"b\", \"c\"]  \n```"
+        },
+        {
           "name": "split",
           "kind": "method",
           "signature": "split(&self, predicate: (u8) -> boolean): Vector<String>",
-          "doc": "Splits the string at each byte where `predicate` returns `true`.  \n  \nThe matching (separator) bytes are **not** included in the resulting  \nsegments. Adjacent separators produce empty strings. A trailing  \nseparator produces a trailing empty string.  \n  \n# Arguments  \n  \n* `predicate` - Callback that receives a byte and returns `true` at  \n  split points.  \n  \n# Returns  \n  \nA `Vector<String>` of segments. The caller owns the vector and all  \nthe strings within it.  \n  \n# How It Works  \n  \n```text  \n  \"a,b,,c\"  with predicate: b == 44 (comma)  \n  \n   a , b , , c  \n   ^         ← segment \"a\"  \n     ^       ← split  \n       ^     ← segment \"b\"  \n         ^   ← split  \n           ^ ← split (empty segment \"\")  \n             ^← segment \"c\"  \n  \n  Result: [\"a\", \"b\", \"\", \"c\"]  \n```  \n  \n# Example  \n  \n```ignis  \n  \nlet csv: String = String::create(\"alice,bob,charlie\");  \n  \n// Split on commas (byte 44)  \nlet parts: Vector<String> = csv.split((b: u8): boolean -> {  \n  return b == 44;  \n});  \n// parts: [\"alice\", \"bob\", \"charlie\"]  \n  \n// Split on spaces  \nlet words: String = String::create(\"hello world foo\");  \nlet tokens: Vector<String> = words.split((b: u8): boolean -> {  \n  return b == 32;  \n});  \n// tokens: [\"hello\", \"world\", \"foo\"]  \n```"
+          "doc": "Splits the string at each byte where `predicate` returns `true`.  \n  \nPrefer `split(separator: char)` or `split((char) -> boolean)`, which  \nwork on Unicode scalars; this form sees raw UTF-8 bytes.  \n  \nThe matching (separator) bytes are **not** included in the resulting  \nsegments. Adjacent separators produce empty strings. A trailing  \nseparator produces a trailing empty string.  \n  \n# Arguments  \n  \n* `predicate` - Callback that receives a byte and returns `true` at  \n  split points.  \n  \n# Returns  \n  \nA `Vector<String>` of segments. The caller owns the vector and all  \nthe strings within it.  \n  \n# How It Works  \n  \n```text  \n  \"a,b,,c\"  with predicate: b == 44 (comma)  \n  \n   a , b , , c  \n   ^         ← segment \"a\"  \n     ^       ← split  \n       ^     ← segment \"b\"  \n         ^   ← split  \n           ^ ← split (empty segment \"\")  \n             ^← segment \"c\"  \n  \n  Result: [\"a\", \"b\", \"\", \"c\"]  \n```  \n  \n# Example  \n  \n```ignis  \n  \nlet csv: String = String::create(\"alice,bob,charlie\");  \n  \n// Split on commas (byte 44); `split(',')` does the same  \nlet parts: Vector<String> = csv.split((b: u8): boolean -> {  \n  return b == 44;  \n});  \n// parts: [\"alice\", \"bob\", \"charlie\"]  \n  \n// Split on spaces  \nlet words: String = String::create(\"hello world foo\");  \nlet tokens: Vector<String> = words.split((b: u8): boolean -> {  \n  return b == 32;  \n});  \n// tokens: [\"hello\", \"world\", \"foo\"]  \n```"
+        },
+        {
+          "name": "split",
+          "kind": "method",
+          "signature": "split(&self, separator: char): Vector<String>",
+          "doc": "Splits the string at every occurrence of `separator`.  \n  \nThe separator is not included in the segments. Adjacent separators  \nproduce empty strings, a trailing separator produces a trailing empty  \nstring, and a string without `separator` yields itself as the only  \nsegment.  \n  \n# Example  \n  \n```ignis  \n  \nlet csv: String = String::create(\"alice,bob,,carol\");  \nlet parts: Vector<String> = csv.split(',');  \n// parts: [\"alice\", \"bob\", \"\", \"carol\"]  \n```"
         },
         {
           "name": "startsWith",
@@ -6413,6 +7147,12 @@
         {
           "name": "trimWhere",
           "kind": "method",
+          "signature": "trimWhere(&self, predicate: (char) -> boolean): String",
+          "doc": "Returns a new string without the leading and trailing Unicode scalars  \nfor which `predicate` returns `true`.  \n  \nReturns an empty string if every scalar matches. Invalid UTF-8 bytes  \nreach `predicate` as U+FFFD, one byte at a time.  \n  \n# Example  \n  \n```ignis  \n  \nlet s: String = String::create(\"-- hola --\");  \nlet trimmed: String = s.trimWhere((c: char): boolean -> {  \n  return c == '-' || c == ' ';  \n});  \n// trimmed == \"hola\"  \n```"
+        },
+        {
+          "name": "trimWhere",
+          "kind": "method",
           "signature": "trimWhere(&self, predicate: (u8) -> boolean): String",
           "doc": "Returns a new string with leading and trailing bytes stripped  \nwhere `predicate` returns `true`.  \n  \nScans inward from both ends, removing bytes as long as the predicate  \nmatches. Returns an empty string if all bytes are stripped.  \n  \n# Arguments  \n  \n* `predicate` - Callback that receives a byte and returns `true` to  \n  strip it.  \n  \n# Returns  \n  \nA new `String` with the outer matching bytes removed. The original  \nstring is unchanged.  \n  \n# How It Works  \n  \n```text  \n  \"  hello  \"  with predicate: b == 32 (space)  \n  \n  Step 1 — scan from left:  \n  [ ][  ][h][e][l][l][o][ ][ ]  \n   ^  ^                          ← strip (space)  \n         ^                       ← stop (not space)  \n  start = 2  \n  \n  Step 2 — scan from right:  \n  [ ][ ][h][e][l][l][o][ ][ ]  \n                         ^  ^   ← strip (space)  \n                      ^         ← stop (not space)  \n  end = 6  \n  \n  Result: substring(2, 5) → \"hello\"  \n```  \n  \n# Example  \n  \n```ignis  \n  \nlet s: String = String::create(\"  hello  \");  \n  \n// Trim spaces (byte 32)  \nlet trimmed: String = s.trimWhere((b: u8): boolean -> { return b == 32; });  \n// trimmed == \"hello\"  \n  \n// Trim tabs and spaces  \nlet mixed: String = String::create(\"\\t hello \\t\");  \nlet clean: String = mixed.trimWhere((b: u8): boolean -> {  \n  return b == 32 || b == 9;  \n});  \n// clean == \"hello\"  \n```"
         }
@@ -6479,6 +7219,30 @@
       "visibility": "private",
       "signature": "function normalizeScalar(scalar: u32): u32",
       "doc": "Maps a surrogate or out-of-range value onto U+FFFD.  \n  \nEncoding never fails: an unrepresentable scalar becomes the replacement  \ncharacter instead, which is what `pushChar` relies on."
+    },
+    {
+      "module": "std::string",
+      "path": "std::string::__closure_thunk_0",
+      "name": "__closure_thunk_0",
+      "kind": "function",
+      "visibility": "private",
+      "signature": "function __closure_thunk_0(__closure_env_0: *mut u8, value: char): boolean"
+    },
+    {
+      "module": "std::string",
+      "path": "std::string::__closure_thunk_1",
+      "name": "__closure_thunk_1",
+      "kind": "function",
+      "visibility": "private",
+      "signature": "function __closure_thunk_1(__closure_env_1: *mut u8, value: char): boolean"
+    },
+    {
+      "module": "std::string",
+      "path": "std::string::__closure_thunk_2",
+      "name": "__closure_thunk_2",
+      "kind": "function",
+      "visibility": "private",
+      "signature": "function __closure_thunk_2(__closure_env_2: *mut u8, value: char): boolean"
     },
     {
       "module": "std::string",
@@ -6913,8 +7677,8 @@
         {
           "name": "filter",
           "kind": "method",
-          "signature": "filter(&self, predicate: (&T) -> boolean): Vector<T>",
-          "doc": "Returns a new vector containing only elements for which `predicate`  \nreturns `true`.  \n  \nElements are copied into the result; the original vector is unchanged.  \nOrder is preserved.  \n  \n# Arguments  \n  \n* `predicate` - Callback that receives `&T` and returns `true` to keep  \n  the element, `false` to discard it.  \n  \n# Returns  \n  \nA new `Vector<T>` containing only the matching elements.  \nThe caller owns the returned vector.  \n  \n# Example  \n  \n```ignis  \n  \nlet mut v: Vector<i32> = Vector::new<i32>();  \nv.push(1);  \nv.push(2);  \nv.push(3);  \nv.push(4);  \n  \nlet evens: Vector<i32> = v.filter((x: &i32): boolean -> {  \n  return *x % 2 == 0;  \n});  \n// evens is [2, 4]  \n```"
+          "signature": "filter(self, predicate: (&T) -> boolean): Vector<T>",
+          "doc": "Returns a new vector containing only elements for which `predicate`  \nreturns `true`.  \n  \nElements are copied into the result; the original vector is unchanged.  \nOrder is preserved.  \n  \n# Arguments  \n  \n* `predicate` - Callback that receives `&T` and returns `true` to keep  \n  the element, `false` to discard it.  \n  \n# Returns  \n  \nA new `Vector<T>` containing only the matching elements.  \nThe caller owns the returned vector.  \n  \n# Ownership  \n  \nConsumes `self`: kept elements are moved into the result and rejected  \nelements are dropped exactly once. This keeps the method sound for  \nelement types that are not Copy (`String`); clone the vector first when  \nthe original is still needed.  \n  \n# Example  \n  \n```ignis  \n  \nlet mut v: Vector<i32> = Vector::new<i32>();  \nv.push(1);  \nv.push(2);  \nv.push(3);  \nv.push(4);  \n  \nlet evens: Vector<i32> = v.filter((x: &i32): boolean -> {  \n  return *x % 2 == 0;  \n});  \n// evens is [2, 4]  \n```"
         },
         {
           "name": "findIndex",
@@ -6996,8 +7760,8 @@
         {
           "name": "reduce",
           "kind": "method",
-          "signature": "reduce(&self, f: (T, &T) -> T): Option<T>",
-          "doc": "Folds the vector left-to-right without an explicit initial value.  \n  \nThe first element is **copied** as the initial accumulator. Then `f`  \nis called for each subsequent element with `(accumulator, &element)`,  \nand its return value becomes the new accumulator.  \n  \nReturns `Option::NONE` for an empty vector.  \n  \n# Arguments  \n  \n* `f` - Callback that takes the accumulator by value and the next  \n  element by reference, and returns the updated accumulator.  \n  \n# Returns  \n  \n`Option::SOME(result)` with the final accumulated value, or  \n`Option::NONE` if the vector is empty.  \n  \n# Example  \n  \n```ignis  \n  \nlet mut v: Vector<i32> = Vector::new<i32>();  \nv.push(1);  \nv.push(2);  \nv.push(3);  \n  \n// Sum all elements: 1 + 2 + 3 = 6  \nlet sum: Option<i32> = v.reduce((acc: i32, x: &i32): i32 -> {  \n  return acc + *x;  \n});  \n// sum == Option::SOME(6)  \n  \n// Empty vector returns NONE  \nlet empty: Vector<i32> = Vector::new<i32>();  \nlet result: Option<i32> = empty.reduce((acc: i32, x: &i32): i32 -> {  \n  return acc + *x;  \n});  \n// result == Option::NONE  \n```  \n  \n# See Also  \n  \nUse `fold<U>` if you need an explicit initial value or a different  \nreturn type."
+          "signature": "reduce(self, f: (T, &T) -> T): Option<T>",
+          "doc": "Folds the vector left-to-right without an explicit initial value.  \n  \nConsumes `self`. The first element is **moved** into the initial  \naccumulator. Then `f` is called for each subsequent element with  \n`(accumulator, &element)`, and its return value becomes the new  \naccumulator; each of those elements is dropped once after `f` returns.  \nClone the vector first when the original is still needed.  \n  \nReturns `Option::NONE` for an empty vector.  \n  \n# Arguments  \n  \n* `f` - Callback that takes the accumulator by value and the next  \n  element by reference, and returns the updated accumulator.  \n  \n# Returns  \n  \n`Option::SOME(result)` with the final accumulated value, or  \n`Option::NONE` if the vector is empty.  \n  \n# Example  \n  \n```ignis  \n  \nlet mut v: Vector<i32> = Vector::new<i32>();  \nv.push(1);  \nv.push(2);  \nv.push(3);  \n  \n// Sum all elements: 1 + 2 + 3 = 6  \nlet sum: Option<i32> = v.reduce((acc: i32, x: &i32): i32 -> {  \n  return acc + *x;  \n});  \n// sum == Option::SOME(6)  \n  \n// Empty vector returns NONE  \nlet empty: Vector<i32> = Vector::new<i32>();  \nlet result: Option<i32> = empty.reduce((acc: i32, x: &i32): i32 -> {  \n  return acc + *x;  \n});  \n// result == Option::NONE  \n```  \n  \n# See Also  \n  \nUse `fold<U>` if you need an explicit initial value or a different  \nreturn type."
         },
         {
           "name": "set",
@@ -7012,12 +7776,474 @@
           "doc": "Sorts the vector in-place using a comparator.  \n  \nUses insertion sort, which is simple, stable, and efficient for  \nsmall-to-moderate sizes. For large vectors a different algorithm  \nmay be preferable.  \n  \n# Arguments  \n  \n* `compare` - Comparator callback that receives two `&T` references  \n  and returns:  \n  - negative (`< 0`) if `a < b`  \n  - zero (`0`)       if `a == b`  \n  - positive (`> 0`) if `a > b`  \n  \n# Stability  \n  \nThe sort is **stable**: elements that compare equal retain their  \noriginal relative order.  \n  \n# Example  \n  \n```ignis  \n  \nlet mut v: Vector<i32> = Vector::new<i32>();  \nv.push(30);  \nv.push(10);  \nv.push(20);  \n  \n// Sort ascending  \nv.sort((a: &i32, b: &i32): i32 -> { return *a - *b; });  \n// v is now [10, 20, 30]  \n  \n// Sort descending  \nv.sort((a: &i32, b: &i32): i32 -> { return *b - *a; });  \n// v is now [30, 20, 10]  \n```"
         },
         {
+          "name": "sorted",
+          "kind": "method",
+          "signature": "sorted(self, compare: (&T, &T) -> i32): Vector<T>",
+          "doc": "Sorts the vector and returns it, consuming `self`.  \n  \nSame ordering and algorithm as `sort`, but the vector is moved in and out  \nso the call can sit in the middle of a chain. `sort` is unchanged and  \nstill sorts in place.  \n  \n# Example  \n  \n```ignis  \n  \nlet mut v: Vector<i32> = Vector::new<i32>();  \nv.push(3);  \nv.push(1);  \nv.push(2);  \n  \nlet ordered: Vector<i32> = v.sorted((a: &i32, b: &i32): i32 -> { return *a - *b; });  \n// ordered is [1, 2, 3]; v was moved  \n```"
+        },
+        {
+          "name": "take",
+          "kind": "method",
+          "signature": "take(self, count: u64): Vector<T>",
+          "doc": "Keeps the first `count` elements and returns the vector, consuming `self`.  \n  \nElements past `count` are dropped in place. When `count` is greater than  \nor equal to the length, every element is kept. The vector is consumed  \n(not copied) so this is sound for element types that are not Copy; clone  \nfirst when the original is still needed.  \n  \n# Example  \n  \n```ignis  \n  \nlet mut v: Vector<i32> = Vector::new<i32>();  \nv.push(10);  \nv.push(20);  \nv.push(30);  \n  \nlet top: Vector<i32> = v.take(2);  \n// top is [10, 20]; v was moved  \n```"
+        },
+        {
           "name": "toSlice",
           "kind": "method",
           "signature": "toSlice(&self): T[]",
           "doc": "Returns a non-owning slice view over initialized elements.  \n  \nThe returned `T[]` borrows the vector storage. It does not own, copy, or  \nextend the lifetime of the elements. Do not mutate the vector in a way  \nthat may reallocate while the slice is live."
         }
       ]
+    },
+    {
+      "module": "std::vector",
+      "path": "std::vector::average",
+      "name": "average",
+      "kind": "function",
+      "visibility": "public",
+      "signature": "function average(values: &Vector<i8>): Option<f64>",
+      "doc": "Returns the arithmetic mean of `values` as an `f64`, or `Option::NONE`  \nwhen it is empty.  \n  \nThe elements are accumulated in an `f64`, so large `i64`/`u64` inputs  \ncannot overflow; their sum is rounded to `f64` precision.  \n  \n# Example  \n  \n```ignis  \n  \nlet values: Vector<i8> = Vector::new<i8>();  \nlet mean: Option<f64> = average(&values);  // NONE  \n```"
+    },
+    {
+      "module": "std::vector",
+      "path": "std::vector::average",
+      "name": "average",
+      "kind": "function",
+      "visibility": "public",
+      "signature": "function average(values: &Vector<i16>): Option<f64>",
+      "doc": "Returns the arithmetic mean of `values` as an `f64`, or `Option::NONE`  \nwhen it is empty.  \n  \nThe elements are accumulated in an `f64`, so large `i64`/`u64` inputs  \ncannot overflow; their sum is rounded to `f64` precision.  \n  \n# Example  \n  \n```ignis  \n  \nlet values: Vector<i16> = Vector::new<i16>();  \nlet mean: Option<f64> = average(&values);  // NONE  \n```"
+    },
+    {
+      "module": "std::vector",
+      "path": "std::vector::average",
+      "name": "average",
+      "kind": "function",
+      "visibility": "public",
+      "signature": "function average(values: &Vector<i32>): Option<f64>",
+      "doc": "Returns the arithmetic mean of `values` as an `f64`, or `Option::NONE`  \nwhen it is empty.  \n  \nThe elements are accumulated in an `f64`, so large `i64`/`u64` inputs  \ncannot overflow; their sum is rounded to `f64` precision.  \n  \n# Example  \n  \n```ignis  \n  \nlet values: Vector<i32> = Vector::new<i32>();  \nlet mean: Option<f64> = average(&values);  // NONE  \n```"
+    },
+    {
+      "module": "std::vector",
+      "path": "std::vector::average",
+      "name": "average",
+      "kind": "function",
+      "visibility": "public",
+      "signature": "function average(values: &Vector<i64>): Option<f64>",
+      "doc": "Returns the arithmetic mean of `values` as an `f64`, or `Option::NONE`  \nwhen it is empty.  \n  \nThe elements are accumulated in an `f64`, so large `i64`/`u64` inputs  \ncannot overflow; their sum is rounded to `f64` precision.  \n  \n# Example  \n  \n```ignis  \n  \nlet values: Vector<i64> = Vector::new<i64>();  \nlet mean: Option<f64> = average(&values);  // NONE  \n```"
+    },
+    {
+      "module": "std::vector",
+      "path": "std::vector::average",
+      "name": "average",
+      "kind": "function",
+      "visibility": "public",
+      "signature": "function average(values: &Vector<u8>): Option<f64>",
+      "doc": "Returns the arithmetic mean of `values` as an `f64`, or `Option::NONE`  \nwhen it is empty.  \n  \nThe elements are accumulated in an `f64`, so large `i64`/`u64` inputs  \ncannot overflow; their sum is rounded to `f64` precision.  \n  \n# Example  \n  \n```ignis  \n  \nlet values: Vector<u8> = Vector::new<u8>();  \nlet mean: Option<f64> = average(&values);  // NONE  \n```"
+    },
+    {
+      "module": "std::vector",
+      "path": "std::vector::average",
+      "name": "average",
+      "kind": "function",
+      "visibility": "public",
+      "signature": "function average(values: &Vector<u16>): Option<f64>",
+      "doc": "Returns the arithmetic mean of `values` as an `f64`, or `Option::NONE`  \nwhen it is empty.  \n  \nThe elements are accumulated in an `f64`, so large `i64`/`u64` inputs  \ncannot overflow; their sum is rounded to `f64` precision.  \n  \n# Example  \n  \n```ignis  \n  \nlet values: Vector<u16> = Vector::new<u16>();  \nlet mean: Option<f64> = average(&values);  // NONE  \n```"
+    },
+    {
+      "module": "std::vector",
+      "path": "std::vector::average",
+      "name": "average",
+      "kind": "function",
+      "visibility": "public",
+      "signature": "function average(values: &Vector<u32>): Option<f64>",
+      "doc": "Returns the arithmetic mean of `values` as an `f64`, or `Option::NONE`  \nwhen it is empty.  \n  \nThe elements are accumulated in an `f64`, so large `i64`/`u64` inputs  \ncannot overflow; their sum is rounded to `f64` precision.  \n  \n# Example  \n  \n```ignis  \n  \nlet values: Vector<u32> = Vector::new<u32>();  \nlet mean: Option<f64> = average(&values);  // NONE  \n```"
+    },
+    {
+      "module": "std::vector",
+      "path": "std::vector::average",
+      "name": "average",
+      "kind": "function",
+      "visibility": "public",
+      "signature": "function average(values: &Vector<u64>): Option<f64>",
+      "doc": "Returns the arithmetic mean of `values` as an `f64`, or `Option::NONE`  \nwhen it is empty.  \n  \nThe elements are accumulated in an `f64`, so large `i64`/`u64` inputs  \ncannot overflow; their sum is rounded to `f64` precision.  \n  \n# Example  \n  \n```ignis  \n  \nlet values: Vector<u64> = Vector::new<u64>();  \nlet mean: Option<f64> = average(&values);  // NONE  \n```"
+    },
+    {
+      "module": "std::vector",
+      "path": "std::vector::average",
+      "name": "average",
+      "kind": "function",
+      "visibility": "public",
+      "signature": "function average(values: &Vector<f32>): Option<f64>",
+      "doc": "Returns the arithmetic mean of `values` as an `f64`, or `Option::NONE`  \nwhen it is empty.  \n  \nThe elements are accumulated in an `f64`, so large `i64`/`u64` inputs  \ncannot overflow; their sum is rounded to `f64` precision.  \n  \n# Example  \n  \n```ignis  \n  \nlet values: Vector<f32> = Vector::new<f32>();  \nlet mean: Option<f64> = average(&values);  // NONE  \n```"
+    },
+    {
+      "module": "std::vector",
+      "path": "std::vector::average",
+      "name": "average",
+      "kind": "function",
+      "visibility": "public",
+      "signature": "function average(values: &Vector<f64>): Option<f64>",
+      "doc": "Returns the arithmetic mean of `values` as an `f64`, or `Option::NONE`  \nwhen it is empty.  \n  \nThe elements are accumulated in an `f64`, so large `i64`/`u64` inputs  \ncannot overflow; their sum is rounded to `f64` precision.  \n  \n# Example  \n  \n```ignis  \n  \nlet values: Vector<f64> = Vector::new<f64>();  \nlet mean: Option<f64> = average(&values);  // NONE  \n```"
+    },
+    {
+      "module": "std::vector",
+      "path": "std::vector::max",
+      "name": "max",
+      "kind": "function",
+      "visibility": "public",
+      "signature": "function max(values: &Vector<i8>): Option<i8>",
+      "doc": "Returns the largest element of `values`, or `Option::NONE` when it is empty.  \n  \n# Example  \n  \n```ignis  \n  \nlet values: Vector<i8> = Vector::new<i8>();  \nlet largest: Option<i8> = max(&values);  // NONE  \n```"
+    },
+    {
+      "module": "std::vector",
+      "path": "std::vector::max",
+      "name": "max",
+      "kind": "function",
+      "visibility": "public",
+      "signature": "function max(values: &Vector<i16>): Option<i16>",
+      "doc": "Returns the largest element of `values`, or `Option::NONE` when it is empty.  \n  \n# Example  \n  \n```ignis  \n  \nlet values: Vector<i16> = Vector::new<i16>();  \nlet largest: Option<i16> = max(&values);  // NONE  \n```"
+    },
+    {
+      "module": "std::vector",
+      "path": "std::vector::max",
+      "name": "max",
+      "kind": "function",
+      "visibility": "public",
+      "signature": "function max(values: &Vector<i32>): Option<i32>",
+      "doc": "Returns the largest element of `values`, or `Option::NONE` when it is empty.  \n  \n# Example  \n  \n```ignis  \n  \nlet values: Vector<i32> = Vector::new<i32>();  \nlet largest: Option<i32> = max(&values);  // NONE  \n```"
+    },
+    {
+      "module": "std::vector",
+      "path": "std::vector::max",
+      "name": "max",
+      "kind": "function",
+      "visibility": "public",
+      "signature": "function max(values: &Vector<i64>): Option<i64>",
+      "doc": "Returns the largest element of `values`, or `Option::NONE` when it is empty.  \n  \n# Example  \n  \n```ignis  \n  \nlet values: Vector<i64> = Vector::new<i64>();  \nlet largest: Option<i64> = max(&values);  // NONE  \n```"
+    },
+    {
+      "module": "std::vector",
+      "path": "std::vector::max",
+      "name": "max",
+      "kind": "function",
+      "visibility": "public",
+      "signature": "function max(values: &Vector<u8>): Option<u8>",
+      "doc": "Returns the largest element of `values`, or `Option::NONE` when it is empty.  \n  \n# Example  \n  \n```ignis  \n  \nlet values: Vector<u8> = Vector::new<u8>();  \nlet largest: Option<u8> = max(&values);  // NONE  \n```"
+    },
+    {
+      "module": "std::vector",
+      "path": "std::vector::max",
+      "name": "max",
+      "kind": "function",
+      "visibility": "public",
+      "signature": "function max(values: &Vector<u16>): Option<u16>",
+      "doc": "Returns the largest element of `values`, or `Option::NONE` when it is empty.  \n  \n# Example  \n  \n```ignis  \n  \nlet values: Vector<u16> = Vector::new<u16>();  \nlet largest: Option<u16> = max(&values);  // NONE  \n```"
+    },
+    {
+      "module": "std::vector",
+      "path": "std::vector::max",
+      "name": "max",
+      "kind": "function",
+      "visibility": "public",
+      "signature": "function max(values: &Vector<u32>): Option<u32>",
+      "doc": "Returns the largest element of `values`, or `Option::NONE` when it is empty.  \n  \n# Example  \n  \n```ignis  \n  \nlet values: Vector<u32> = Vector::new<u32>();  \nlet largest: Option<u32> = max(&values);  // NONE  \n```"
+    },
+    {
+      "module": "std::vector",
+      "path": "std::vector::max",
+      "name": "max",
+      "kind": "function",
+      "visibility": "public",
+      "signature": "function max(values: &Vector<u64>): Option<u64>",
+      "doc": "Returns the largest element of `values`, or `Option::NONE` when it is empty.  \n  \n# Example  \n  \n```ignis  \n  \nlet values: Vector<u64> = Vector::new<u64>();  \nlet largest: Option<u64> = max(&values);  // NONE  \n```"
+    },
+    {
+      "module": "std::vector",
+      "path": "std::vector::max",
+      "name": "max",
+      "kind": "function",
+      "visibility": "public",
+      "signature": "function max(values: &Vector<f32>): Option<f32>",
+      "doc": "Returns the largest element of `values`, or `Option::NONE` when it is empty.  \n  \n# Example  \n  \n```ignis  \n  \nlet values: Vector<f32> = Vector::new<f32>();  \nlet largest: Option<f32> = max(&values);  // NONE  \n```"
+    },
+    {
+      "module": "std::vector",
+      "path": "std::vector::max",
+      "name": "max",
+      "kind": "function",
+      "visibility": "public",
+      "signature": "function max(values: &Vector<f64>): Option<f64>",
+      "doc": "Returns the largest element of `values`, or `Option::NONE` when it is empty.  \n  \n# Example  \n  \n```ignis  \n  \nlet values: Vector<f64> = Vector::new<f64>();  \nlet largest: Option<f64> = max(&values);  // NONE  \n```"
+    },
+    {
+      "module": "std::vector",
+      "path": "std::vector::min",
+      "name": "min",
+      "kind": "function",
+      "visibility": "public",
+      "signature": "function min(values: &Vector<i8>): Option<i8>",
+      "doc": "Returns the smallest element of `values`, or `Option::NONE` when it is empty.  \n  \n# Example  \n  \n```ignis  \n  \nlet values: Vector<i8> = Vector::new<i8>();  \nlet smallest: Option<i8> = min(&values);  // NONE  \n```"
+    },
+    {
+      "module": "std::vector",
+      "path": "std::vector::min",
+      "name": "min",
+      "kind": "function",
+      "visibility": "public",
+      "signature": "function min(values: &Vector<i16>): Option<i16>",
+      "doc": "Returns the smallest element of `values`, or `Option::NONE` when it is empty.  \n  \n# Example  \n  \n```ignis  \n  \nlet values: Vector<i16> = Vector::new<i16>();  \nlet smallest: Option<i16> = min(&values);  // NONE  \n```"
+    },
+    {
+      "module": "std::vector",
+      "path": "std::vector::min",
+      "name": "min",
+      "kind": "function",
+      "visibility": "public",
+      "signature": "function min(values: &Vector<i32>): Option<i32>",
+      "doc": "Returns the smallest element of `values`, or `Option::NONE` when it is empty.  \n  \n# Example  \n  \n```ignis  \n  \nlet values: Vector<i32> = Vector::new<i32>();  \nlet smallest: Option<i32> = min(&values);  // NONE  \n```"
+    },
+    {
+      "module": "std::vector",
+      "path": "std::vector::min",
+      "name": "min",
+      "kind": "function",
+      "visibility": "public",
+      "signature": "function min(values: &Vector<i64>): Option<i64>",
+      "doc": "Returns the smallest element of `values`, or `Option::NONE` when it is empty.  \n  \n# Example  \n  \n```ignis  \n  \nlet values: Vector<i64> = Vector::new<i64>();  \nlet smallest: Option<i64> = min(&values);  // NONE  \n```"
+    },
+    {
+      "module": "std::vector",
+      "path": "std::vector::min",
+      "name": "min",
+      "kind": "function",
+      "visibility": "public",
+      "signature": "function min(values: &Vector<u8>): Option<u8>",
+      "doc": "Returns the smallest element of `values`, or `Option::NONE` when it is empty.  \n  \n# Example  \n  \n```ignis  \n  \nlet values: Vector<u8> = Vector::new<u8>();  \nlet smallest: Option<u8> = min(&values);  // NONE  \n```"
+    },
+    {
+      "module": "std::vector",
+      "path": "std::vector::min",
+      "name": "min",
+      "kind": "function",
+      "visibility": "public",
+      "signature": "function min(values: &Vector<u16>): Option<u16>",
+      "doc": "Returns the smallest element of `values`, or `Option::NONE` when it is empty.  \n  \n# Example  \n  \n```ignis  \n  \nlet values: Vector<u16> = Vector::new<u16>();  \nlet smallest: Option<u16> = min(&values);  // NONE  \n```"
+    },
+    {
+      "module": "std::vector",
+      "path": "std::vector::min",
+      "name": "min",
+      "kind": "function",
+      "visibility": "public",
+      "signature": "function min(values: &Vector<u32>): Option<u32>",
+      "doc": "Returns the smallest element of `values`, or `Option::NONE` when it is empty.  \n  \n# Example  \n  \n```ignis  \n  \nlet values: Vector<u32> = Vector::new<u32>();  \nlet smallest: Option<u32> = min(&values);  // NONE  \n```"
+    },
+    {
+      "module": "std::vector",
+      "path": "std::vector::min",
+      "name": "min",
+      "kind": "function",
+      "visibility": "public",
+      "signature": "function min(values: &Vector<u64>): Option<u64>",
+      "doc": "Returns the smallest element of `values`, or `Option::NONE` when it is empty.  \n  \n# Example  \n  \n```ignis  \n  \nlet values: Vector<u64> = Vector::new<u64>();  \nlet smallest: Option<u64> = min(&values);  // NONE  \n```"
+    },
+    {
+      "module": "std::vector",
+      "path": "std::vector::min",
+      "name": "min",
+      "kind": "function",
+      "visibility": "public",
+      "signature": "function min(values: &Vector<f32>): Option<f32>",
+      "doc": "Returns the smallest element of `values`, or `Option::NONE` when it is empty.  \n  \n# Example  \n  \n```ignis  \n  \nlet values: Vector<f32> = Vector::new<f32>();  \nlet smallest: Option<f32> = min(&values);  // NONE  \n```"
+    },
+    {
+      "module": "std::vector",
+      "path": "std::vector::min",
+      "name": "min",
+      "kind": "function",
+      "visibility": "public",
+      "signature": "function min(values: &Vector<f64>): Option<f64>",
+      "doc": "Returns the smallest element of `values`, or `Option::NONE` when it is empty.  \n  \n# Example  \n  \n```ignis  \n  \nlet values: Vector<f64> = Vector::new<f64>();  \nlet smallest: Option<f64> = min(&values);  // NONE  \n```"
+    },
+    {
+      "module": "std::vector",
+      "path": "std::vector::product",
+      "name": "product",
+      "kind": "function",
+      "visibility": "public",
+      "signature": "function product(values: &Vector<i8>): i8",
+      "doc": "Multiplies the elements of `values`; an empty vector gives `1`.  \n  \nThe result has the element type and uses ordinary `i8` arithmetic, so it  \nfollows that type's overflow behavior.  \n  \n# Example  \n  \n```ignis  \n  \nlet mut values: Vector<i8> = Vector::new<i8>();  \nvalues.push(1 as i8);  \nlet result: i8 = product(&values);  // 1  \n```"
+    },
+    {
+      "module": "std::vector",
+      "path": "std::vector::product",
+      "name": "product",
+      "kind": "function",
+      "visibility": "public",
+      "signature": "function product(values: &Vector<i16>): i16",
+      "doc": "Multiplies the elements of `values`; an empty vector gives `1`.  \n  \nThe result has the element type and uses ordinary `i16` arithmetic, so it  \nfollows that type's overflow behavior.  \n  \n# Example  \n  \n```ignis  \n  \nlet mut values: Vector<i16> = Vector::new<i16>();  \nvalues.push(1 as i16);  \nlet result: i16 = product(&values);  // 1  \n```"
+    },
+    {
+      "module": "std::vector",
+      "path": "std::vector::product",
+      "name": "product",
+      "kind": "function",
+      "visibility": "public",
+      "signature": "function product(values: &Vector<i32>): i32",
+      "doc": "Multiplies the elements of `values`; an empty vector gives `1`.  \n  \nThe result has the element type and uses ordinary `i32` arithmetic, so it  \nfollows that type's overflow behavior.  \n  \n# Example  \n  \n```ignis  \n  \nlet mut values: Vector<i32> = Vector::new<i32>();  \nvalues.push(1 as i32);  \nlet result: i32 = product(&values);  // 1  \n```"
+    },
+    {
+      "module": "std::vector",
+      "path": "std::vector::product",
+      "name": "product",
+      "kind": "function",
+      "visibility": "public",
+      "signature": "function product(values: &Vector<i64>): i64",
+      "doc": "Multiplies the elements of `values`; an empty vector gives `1`.  \n  \nThe result has the element type and uses ordinary `i64` arithmetic, so it  \nfollows that type's overflow behavior.  \n  \n# Example  \n  \n```ignis  \n  \nlet mut values: Vector<i64> = Vector::new<i64>();  \nvalues.push(1 as i64);  \nlet result: i64 = product(&values);  // 1  \n```"
+    },
+    {
+      "module": "std::vector",
+      "path": "std::vector::product",
+      "name": "product",
+      "kind": "function",
+      "visibility": "public",
+      "signature": "function product(values: &Vector<u8>): u8",
+      "doc": "Multiplies the elements of `values`; an empty vector gives `1`.  \n  \nThe result has the element type and uses ordinary `u8` arithmetic, so it  \nfollows that type's overflow behavior.  \n  \n# Example  \n  \n```ignis  \n  \nlet mut values: Vector<u8> = Vector::new<u8>();  \nvalues.push(1 as u8);  \nlet result: u8 = product(&values);  // 1  \n```"
+    },
+    {
+      "module": "std::vector",
+      "path": "std::vector::product",
+      "name": "product",
+      "kind": "function",
+      "visibility": "public",
+      "signature": "function product(values: &Vector<u16>): u16",
+      "doc": "Multiplies the elements of `values`; an empty vector gives `1`.  \n  \nThe result has the element type and uses ordinary `u16` arithmetic, so it  \nfollows that type's overflow behavior.  \n  \n# Example  \n  \n```ignis  \n  \nlet mut values: Vector<u16> = Vector::new<u16>();  \nvalues.push(1 as u16);  \nlet result: u16 = product(&values);  // 1  \n```"
+    },
+    {
+      "module": "std::vector",
+      "path": "std::vector::product",
+      "name": "product",
+      "kind": "function",
+      "visibility": "public",
+      "signature": "function product(values: &Vector<u32>): u32",
+      "doc": "Multiplies the elements of `values`; an empty vector gives `1`.  \n  \nThe result has the element type and uses ordinary `u32` arithmetic, so it  \nfollows that type's overflow behavior.  \n  \n# Example  \n  \n```ignis  \n  \nlet mut values: Vector<u32> = Vector::new<u32>();  \nvalues.push(1 as u32);  \nlet result: u32 = product(&values);  // 1  \n```"
+    },
+    {
+      "module": "std::vector",
+      "path": "std::vector::product",
+      "name": "product",
+      "kind": "function",
+      "visibility": "public",
+      "signature": "function product(values: &Vector<u64>): u64",
+      "doc": "Multiplies the elements of `values`; an empty vector gives `1`.  \n  \nThe result has the element type and uses ordinary `u64` arithmetic, so it  \nfollows that type's overflow behavior.  \n  \n# Example  \n  \n```ignis  \n  \nlet mut values: Vector<u64> = Vector::new<u64>();  \nvalues.push(1 as u64);  \nlet result: u64 = product(&values);  // 1  \n```"
+    },
+    {
+      "module": "std::vector",
+      "path": "std::vector::product",
+      "name": "product",
+      "kind": "function",
+      "visibility": "public",
+      "signature": "function product(values: &Vector<f32>): f32",
+      "doc": "Multiplies the elements of `values`; an empty vector gives `1`.  \n  \nThe result has the element type and uses ordinary `f32` arithmetic, so it  \nfollows that type's overflow behavior.  \n  \n# Example  \n  \n```ignis  \n  \nlet mut values: Vector<f32> = Vector::new<f32>();  \nvalues.push(1.0);  \nlet result: f32 = product(&values);  // 1  \n```"
+    },
+    {
+      "module": "std::vector",
+      "path": "std::vector::product",
+      "name": "product",
+      "kind": "function",
+      "visibility": "public",
+      "signature": "function product(values: &Vector<f64>): f64",
+      "doc": "Multiplies the elements of `values`; an empty vector gives `1`.  \n  \nThe result has the element type and uses ordinary `f64` arithmetic, so it  \nfollows that type's overflow behavior.  \n  \n# Example  \n  \n```ignis  \n  \nlet mut values: Vector<f64> = Vector::new<f64>();  \nvalues.push(1.0);  \nlet result: f64 = product(&values);  // 1  \n```"
+    },
+    {
+      "module": "std::vector",
+      "path": "std::vector::sum",
+      "name": "sum",
+      "kind": "function",
+      "visibility": "public",
+      "signature": "function sum(values: &Vector<i8>): i8",
+      "doc": "Adds up the elements of `values`; an empty vector gives `0`.  \n  \nThe result has the element type and uses ordinary `i8` arithmetic, so it  \nfollows that type's overflow behavior.  \n  \n# Example  \n  \n```ignis  \n  \nlet mut values: Vector<i8> = Vector::new<i8>();  \nvalues.push(1 as i8);  \nvalues.push(1 as i8);  \nlet total: i8 = sum(&values);  // 2  \n```"
+    },
+    {
+      "module": "std::vector",
+      "path": "std::vector::sum",
+      "name": "sum",
+      "kind": "function",
+      "visibility": "public",
+      "signature": "function sum(values: &Vector<i16>): i16",
+      "doc": "Adds up the elements of `values`; an empty vector gives `0`.  \n  \nThe result has the element type and uses ordinary `i16` arithmetic, so it  \nfollows that type's overflow behavior.  \n  \n# Example  \n  \n```ignis  \n  \nlet mut values: Vector<i16> = Vector::new<i16>();  \nvalues.push(1 as i16);  \nvalues.push(1 as i16);  \nlet total: i16 = sum(&values);  // 2  \n```"
+    },
+    {
+      "module": "std::vector",
+      "path": "std::vector::sum",
+      "name": "sum",
+      "kind": "function",
+      "visibility": "public",
+      "signature": "function sum(values: &Vector<i32>): i32",
+      "doc": "Adds up the elements of `values`; an empty vector gives `0`.  \n  \nThe result has the element type and uses ordinary `i32` arithmetic, so it  \nfollows that type's overflow behavior.  \n  \n# Example  \n  \n```ignis  \n  \nlet mut values: Vector<i32> = Vector::new<i32>();  \nvalues.push(1 as i32);  \nvalues.push(1 as i32);  \nlet total: i32 = sum(&values);  // 2  \n```"
+    },
+    {
+      "module": "std::vector",
+      "path": "std::vector::sum",
+      "name": "sum",
+      "kind": "function",
+      "visibility": "public",
+      "signature": "function sum(values: &Vector<i64>): i64",
+      "doc": "Adds up the elements of `values`; an empty vector gives `0`.  \n  \nThe result has the element type and uses ordinary `i64` arithmetic, so it  \nfollows that type's overflow behavior.  \n  \n# Example  \n  \n```ignis  \n  \nlet mut values: Vector<i64> = Vector::new<i64>();  \nvalues.push(1 as i64);  \nvalues.push(1 as i64);  \nlet total: i64 = sum(&values);  // 2  \n```"
+    },
+    {
+      "module": "std::vector",
+      "path": "std::vector::sum",
+      "name": "sum",
+      "kind": "function",
+      "visibility": "public",
+      "signature": "function sum(values: &Vector<u8>): u8",
+      "doc": "Adds up the elements of `values`; an empty vector gives `0`.  \n  \nThe result has the element type and uses ordinary `u8` arithmetic, so it  \nfollows that type's overflow behavior.  \n  \n# Example  \n  \n```ignis  \n  \nlet mut values: Vector<u8> = Vector::new<u8>();  \nvalues.push(1 as u8);  \nvalues.push(1 as u8);  \nlet total: u8 = sum(&values);  // 2  \n```"
+    },
+    {
+      "module": "std::vector",
+      "path": "std::vector::sum",
+      "name": "sum",
+      "kind": "function",
+      "visibility": "public",
+      "signature": "function sum(values: &Vector<u16>): u16",
+      "doc": "Adds up the elements of `values`; an empty vector gives `0`.  \n  \nThe result has the element type and uses ordinary `u16` arithmetic, so it  \nfollows that type's overflow behavior.  \n  \n# Example  \n  \n```ignis  \n  \nlet mut values: Vector<u16> = Vector::new<u16>();  \nvalues.push(1 as u16);  \nvalues.push(1 as u16);  \nlet total: u16 = sum(&values);  // 2  \n```"
+    },
+    {
+      "module": "std::vector",
+      "path": "std::vector::sum",
+      "name": "sum",
+      "kind": "function",
+      "visibility": "public",
+      "signature": "function sum(values: &Vector<u32>): u32",
+      "doc": "Adds up the elements of `values`; an empty vector gives `0`.  \n  \nThe result has the element type and uses ordinary `u32` arithmetic, so it  \nfollows that type's overflow behavior.  \n  \n# Example  \n  \n```ignis  \n  \nlet mut values: Vector<u32> = Vector::new<u32>();  \nvalues.push(1 as u32);  \nvalues.push(1 as u32);  \nlet total: u32 = sum(&values);  // 2  \n```"
+    },
+    {
+      "module": "std::vector",
+      "path": "std::vector::sum",
+      "name": "sum",
+      "kind": "function",
+      "visibility": "public",
+      "signature": "function sum(values: &Vector<u64>): u64",
+      "doc": "Adds up the elements of `values`; an empty vector gives `0`.  \n  \nThe result has the element type and uses ordinary `u64` arithmetic, so it  \nfollows that type's overflow behavior.  \n  \n# Example  \n  \n```ignis  \n  \nlet mut values: Vector<u64> = Vector::new<u64>();  \nvalues.push(1 as u64);  \nvalues.push(1 as u64);  \nlet total: u64 = sum(&values);  // 2  \n```"
+    },
+    {
+      "module": "std::vector",
+      "path": "std::vector::sum",
+      "name": "sum",
+      "kind": "function",
+      "visibility": "public",
+      "signature": "function sum(values: &Vector<f32>): f32",
+      "doc": "Adds up the elements of `values`; an empty vector gives `0`.  \n  \nThe result has the element type and uses ordinary `f32` arithmetic, so it  \nfollows that type's overflow behavior.  \n  \n# Example  \n  \n```ignis  \n  \nlet mut values: Vector<f32> = Vector::new<f32>();  \nvalues.push(1.0);  \nvalues.push(1.0);  \nlet total: f32 = sum(&values);  // 2  \n```"
+    },
+    {
+      "module": "std::vector",
+      "path": "std::vector::sum",
+      "name": "sum",
+      "kind": "function",
+      "visibility": "public",
+      "signature": "function sum(values: &Vector<f64>): f64",
+      "doc": "Adds up the elements of `values`; an empty vector gives `0`.  \n  \nThe result has the element type and uses ordinary `f64` arithmetic, so it  \nfollows that type's overflow behavior.  \n  \n# Example  \n  \n```ignis  \n  \nlet mut values: Vector<f64> = Vector::new<f64>();  \nvalues.push(1.0);  \nvalues.push(1.0);  \nlet total: f64 = sum(&values);  // 2  \n```"
     }
   ]
 }
