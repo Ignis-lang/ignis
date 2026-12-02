@@ -425,8 +425,23 @@ export namespace Lowering {
     };
   }
 
-  /// Assigning to a variable of type `&mut T` writes through the reference,
-  /// so the target is wrapped in a `Dereference` node. Mirrors the oracle's
+  /// Whether an assignment target is a call, or one in parentheses.
+  function isCallAssignmentTarget(module: &Ast::Module, exprId: Ast::ExpressionId): boolean {
+    let Option::SOME(expression) = module.expressions.get(exprId) else {
+      return false;
+    };
+
+    return match (expression) {
+      Ast::Expression::Node::Call(_) -> true,
+      Ast::Expression::Node::Grouped(grouped) -> Lowering::isCallAssignmentTarget(module, grouped.expression),
+      _ -> false,
+    };
+  }
+
+  /// Assigning to a variable of type `&mut T`, or to a call returning one,
+  /// writes through the reference, so the target is wrapped in a
+  /// `Dereference` node. The call stays a single HIR node under it, so it
+  /// is evaluated once even for a compound assignment. Mirrors the oracle's
   /// `lower_implicit_mut_ref_assignment_target`.
   function implicitMutRefAssignmentTarget(
     defStore: &mut Analyzer::DefinitionStore,
@@ -436,7 +451,7 @@ export namespace Lowering {
     targetExprId: Ast::ExpressionId,
     target: Hir::HirId,
   ): Hir::HirId {
-    if (!Lowering::isNamedAssignmentTarget(module, targetExprId)) {
+    if (!Lowering::isNamedAssignmentTarget(module, targetExprId) && !Lowering::isCallAssignmentTarget(module, targetExprId)) {
       return target;
     }
 
@@ -4360,8 +4375,18 @@ export namespace Lowering {
     span: SourceSpan,
     operation: Hir::BinaryOperation,
   ): Hir::HirId {
-    let target: Hir::HirId = Lowering::lowerExpr(defStore, typeStore, symbols, module, output, locals, hir, operandId);
-    let operandType: Analyzer::TypeId = Lowering::exprTypeOrVoid(typeStore, &output.typecheck, operandId);
+    let loweredOperand: Hir::HirId = Lowering::lowerExpr(defStore, typeStore, symbols, module, output, locals, hir, operandId);
+
+    // A `&mut T` local or call steps the `T` it refers to; the dereference
+    // wraps the single lowered operand, so a call still runs once.
+    let target: Hir::HirId = Lowering::implicitMutRefAssignmentTarget(defStore, typeStore, module, hir, operandId, loweredOperand);
+    let mut operandType: Analyzer::TypeId = Lowering::exprTypeOrVoid(typeStore, &output.typecheck, operandId);
+
+    let hirReader: &mut Hir::HirStore = hir;
+    if (let Option::SOME(targetNode) = hirReader.get(target)) {
+      operandType = targetNode.typeId;
+    }
+
     let voidTypeId: Analyzer::TypeId = Lowering::voidType(typeStore);
 
     let mut oneHirRef: &mut Hir::HirStore = hir;

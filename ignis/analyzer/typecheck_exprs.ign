@@ -477,6 +477,21 @@ export namespace Analyzer {
       exprId: Ast::ExpressionId,
       value: &Ast::Expression::Assignment,
     ): Option<Analyzer::TypeId> {
+      // `call() = v` and `call() op= v` write through the `&mut T` the call
+      // returns, as `*call() op= v` does.
+      if (Analyzer::Typecheck::isCallAssignmentTarget(module, value.target)) {
+        return Analyzer::Typecheck::checkCallAssignment(
+          state,
+          defStore,
+          typeStore,
+          symbols,
+          module,
+          resolvedBodies,
+          exprId,
+          value,
+        );
+      }
+
       // A place target (`*x`, `obj.field`, `v[i]`) carries no resolver ref of
       // its own, so it is typechecked as an expression and its mutability
       // comes from the place walk instead of a local binding.
@@ -624,6 +639,89 @@ export namespace Analyzer {
 
       // The assignment target's type is the expectation for the right side,
       // mirroring the reference analyzer's `typecheck_assignment_expr`.
+      let actualTypeOpt: Option<Analyzer::TypeId> = Analyzer::Typecheck::checkExprExpected(
+        state,
+        defStore,
+        typeStore,
+        symbols,
+        module,
+        resolvedBodies,
+        value.value,
+        Option::SOME(targetType),
+      );
+      let Option::SOME(actualType) = actualTypeOpt else {
+        return Option::NONE;
+      };
+
+      if (!Analyzer::Typecheck::assignmentValueMatchesTarget(state, defStore, typeStore, symbols, value.span, value.operator, targetType, actualType)) {
+        return Option::NONE;
+      }
+
+      Analyzer::Typecheck::recordExprType(state, exprId, targetType);
+      return Option::SOME(targetType);
+    }
+
+    /// Whether `exprId` names a variable directly: a bare name, a path, or
+    /// either inside parentheses.
+    function isNamedAssignmentTarget(module: &Ast::Module, exprId: Ast::ExpressionId): boolean {
+      let Option::SOME(expr) = module.expressions.get(exprId) else {
+        return false;
+      };
+
+      return match (expr) {
+        Ast::Expression::Node::Variable(_) -> true,
+        Ast::Expression::Node::Path(_) -> true,
+        Ast::Expression::Node::Grouped(grouped) -> Analyzer::Typecheck::isNamedAssignmentTarget(module, grouped.expression),
+        _ -> false,
+      };
+    }
+
+    /// Whether `exprId` is a call, possibly in parentheses: the target of an
+    /// assignment through the reference the call returns.
+    function isCallAssignmentTarget(module: &Ast::Module, exprId: Ast::ExpressionId): boolean {
+      let Option::SOME(expr) = module.expressions.get(exprId) else {
+        return false;
+      };
+
+      return match (expr) {
+        Ast::Expression::Node::Call(_) -> true,
+        Ast::Expression::Node::Grouped(grouped) -> Analyzer::Typecheck::isCallAssignmentTarget(module, grouped.expression),
+        _ -> false,
+      };
+    }
+
+    /// `call() = v` / `call() op= v`: the call must return `&mut T`, and the
+    /// assignment writes the `T` it refers to. The call is typechecked once
+    /// as the target; lowering wraps it in a dereference, so it also runs once.
+    function checkCallAssignment(
+      state: &mut Analyzer::Typecheck::TypecheckState,
+      defStore: &mut Analyzer::DefinitionStore,
+      typeStore: &mut Analyzer::TypeStore,
+      symbols: &mut Analyzer::SymbolTable,
+      module: &Ast::Module,
+      resolvedBodies: &Analyzer::ResolverBodies::ResolverBodiesOutput,
+      exprId: Ast::ExpressionId,
+      value: &Ast::Expression::Assignment,
+    ): Option<Analyzer::TypeId> {
+      let callTypeOpt: Option<Analyzer::TypeId> = Analyzer::Typecheck::checkExpr(
+        state,
+        defStore,
+        typeStore,
+        symbols,
+        module,
+        resolvedBodies,
+        value.target,
+      );
+      let Option::SOME(callType) = callTypeOpt else {
+        return Option::NONE;
+      };
+
+      let Option::SOME(targetType) = Analyzer::Typecheck::mutableReferenceReferent(defStore, typeStore, callType) else {
+        let message: String = `Cannot assign to the result of a call returning '${typeStore.nameOfResolved(callType, &*defStore, &*symbols).toStr()}': only a call returning a mutable reference ('&mut T') can be assigned through`;
+        Analyzer::Typecheck::emitDiagnostic(state, value.span, DiagnosticCode::IMMUTABLE_ASSIGNMENT, message.toStr());
+        return Option::NONE;
+      };
+
       let actualTypeOpt: Option<Analyzer::TypeId> = Analyzer::Typecheck::checkExprExpected(
         state,
         defStore,
@@ -804,14 +902,36 @@ export namespace Analyzer {
         return Option::NONE;
       };
 
-      if (!Analyzer::Typecheck::isAssignablePlaceExpr(state, defStore, typeStore, resolvedBodies, module, operandId)) {
-        Analyzer::Typecheck::emitImmutableAssignment(state, module, span, operandId);
+      // `reference++` on a local of type `&mut T`, or `call()++` on a call
+      // returning one, steps the `T` it refers to, as `+=` does. Lowering
+      // wraps the operand in a dereference.
+      let mut stepType: Analyzer::TypeId = operandType;
+      let isNamedOrCall: boolean = Analyzer::Typecheck::isNamedAssignmentTarget(module, operandId) || Analyzer::Typecheck::isCallAssignmentTarget(module, operandId);
+      let mut throughReference: boolean = false;
+
+      if (isNamedOrCall) {
+        if (let Option::SOME(referent) = Analyzer::Typecheck::mutableReferenceReferent(defStore, typeStore, operandType)) {
+          stepType = referent;
+          throughReference = true;
+        }
+      }
+
+      if (Analyzer::Typecheck::isCallAssignmentTarget(module, operandId) && !throughReference) {
+        let message: String = `Cannot assign to the result of a call returning '${typeStore.nameOfResolved(operandType, &*defStore, &*symbols).toStr()}': only a call returning a mutable reference ('&mut T') can be assigned through`;
+        Analyzer::Typecheck::emitDiagnostic(state, span, DiagnosticCode::IMMUTABLE_ASSIGNMENT, message.toStr());
         return Option::NONE;
       }
 
-      Analyzer::Typecheck::markMutationTarget(state, resolvedBodies, module, operandId);
+      if (!throughReference) {
+        if (!Analyzer::Typecheck::isAssignablePlaceExpr(state, defStore, typeStore, resolvedBodies, module, operandId)) {
+          Analyzer::Typecheck::emitImmutableAssignment(state, module, span, operandId);
+          return Option::NONE;
+        }
 
-      if (!Analyzer::Typecheck::isNumericTypeQuiet(defStore, typeStore, operandType)) {
+        Analyzer::Typecheck::markMutationTarget(state, resolvedBodies, module, operandId);
+      }
+
+      if (!Analyzer::Typecheck::isNumericTypeQuiet(defStore, typeStore, stepType)) {
         Analyzer::Typecheck::emitDiagnostic(
           state,
           span,
@@ -821,8 +941,8 @@ export namespace Analyzer {
         return Option::NONE;
       }
 
-      Analyzer::Typecheck::recordExprType(state, exprId, operandType);
-      return Option::SOME(operandType);
+      Analyzer::Typecheck::recordExprType(state, exprId, stepType);
+      return Option::SOME(stepType);
     }
 
     /// Typechecks an assignment whose target names a place: `*x = v`,

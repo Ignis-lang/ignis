@@ -1,0 +1,36 @@
+record Inner {
+  public value: i32;
+
+  public valueRef(&mut self): &mut i32 {
+    return &mut self.value;
+  }
+}
+
+record Outer {
+  public inner: Inner;
+  public calls: i32;
+
+  public innerRef(&mut self): &mut Inner {
+    self.calls += 1;
+    return &mut self.inner;
+  }
+}
+
+function main(): i32 {
+  let mut outer: Outer = Outer { inner: Inner { value: 1 }, calls: 0 };
+  outer.innerRef().valueRef() += 1;
+  (outer.innerRef().valueRef()) = outer.inner.value + 10;
+  outer.innerRef().valueRef()++;
+  let mut other: i32 = 100;
+  let pick: (&mut i32) -> &mut i32 = (reference: &mut i32): &mut i32 -> {
+    return reference;
+  };
+  pick(&mut other) += *outer.innerRef().valueRef();
+  pick(&mut other)--;
+
+  if (outer.inner.value != 13 || outer.calls != 4 || other != 112) {
+    return 1;
+  }
+
+  return 0;
+}
