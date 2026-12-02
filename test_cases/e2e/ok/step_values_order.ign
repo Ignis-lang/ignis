@@ -1,0 +1,121 @@
+import Io from "std::io";
+
+record Cell {
+  public value: i32;
+  public calls: i32;
+
+  public next(&mut self): &mut i32 {
+    self.calls += 1;
+    return &mut self.value;
+  }
+}
+function f(a: i32, b: i32): i32 {
+  return a * 100 + b;
+}
+function main(): i32 {
+  let mut x: i32 = 5;
+  let a: i32 = x++;
+  let b: i32 = ++x;
+  let c: i32 = x--;
+  let d: i32 = --x;
+  if (a != 5 || b != 7 || c != 7 || d != 5 || x != 5) {
+    return 1;
+  }
+
+  // nested
+  let arr: i32[4] = [10, 20, 30, 40];
+  let mut i: i32 = 0;
+  let e: i32 = arr[i++];
+  let g: i32 = arr[++i];
+  if (e != 10 || g != 30 || i != 2) {
+    return 2;
+  }
+  let mut y: i32 = 1;
+  let r: i32 = f(y++, ++y);
+  Io::println(r.toString());
+
+  // for update
+  let mut total: i32 = 0;
+  for (let k: i32 = 0; k < 5; ++k) {
+    total += k;
+  }
+  for (let k: i32 = 5; k > 0; --k) {
+    total += k;
+  }
+  if (total != 25) {
+    return 3;
+  }
+
+  // while condition
+  let mut n: i32 = 0;
+  let mut loops: i32 = 0;
+  while (n++ < 3) {
+    loops += 1;
+  }
+  if (loops != 3 || n != 4) {
+    return 4;
+  }
+  let mut m: i32 = 0;
+  let mut loops2: i32 = 0;
+  while (++m < 3) {
+    loops2 += 1;
+  }
+  if (loops2 != 2 || m != 3) {
+    return 5;
+  }
+
+  // u8 wrap
+  let mut u: u8 = 255;
+  let uOld: u8 = u++;
+  if (uOld != 255 || u != 0) {
+    return 6;
+  }
+  let uNew: u8 = --u;
+  if (uNew != 255) {
+    return 7;
+  }
+
+  // f64
+  let mut fl: f64 = 1.5;
+  let fo: f64 = fl++;
+  let fn2: f64 = ++fl;
+  if (fo != 1.5 || fn2 != 3.5) {
+    return 8;
+  }
+
+  // &mut local
+  let mut target: i32 = 9;
+  let reference: &mut i32 = &mut target;
+  let ro: i32 = reference++;
+  let rn: i32 = ++reference;
+  reference--;
+  --reference;
+  if (ro != 9 || rn != 11 || target != 9) {
+    return 9;
+  }
+
+  // call &mut, count calls
+  let mut cell: Cell = Cell { value: 0, calls: 0 };
+  let co: i32 = cell.next()++;
+  let cn: i32 = ++cell.next();
+  cell.next()++;
+  ++cell.next();
+  --cell.next();
+  if (co != 0 || cn != 2 || cell.calls != 5 || cell.value != 3) {
+    return 10;
+  }
+
+  // field
+  let fo2: i32 = cell.value++;
+  let fn3: i32 = ++cell.value;
+  if (fo2 != 3 || fn3 != 5) {
+    return 11;
+  }
+
+  // in expressions
+  let mut z: i32 = 3;
+  let w: i32 = ++z * 2 + z++;
+  Io::println(w.toString());
+  Io::println(z.toString());
+  return 0;
+}

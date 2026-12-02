@@ -874,11 +874,14 @@ export namespace Analyzer {
       return referentOpt;
     }
 
-    /// Typechecks `operand++` and `operand--`.
+    /// Typechecks `operand++`, `operand--`, `++operand` and `--operand`.
     ///
     /// The operand must be a mutable place of numeric type; the expression
-    /// takes the operand's type, mirroring the reference analyzer.
-    function checkPostfixStep(
+    /// takes the operand's type, mirroring the reference analyzer. Postfix
+    /// yields the old value and prefix the new one, so both have the type of
+    /// the place. `prefixOperator` is the written operator of a prefix form
+    /// (`"++"`, `"--"`) and `NONE` for a postfix form.
+    function checkStep(
       state: &mut Analyzer::Typecheck::TypecheckState,
       defStore: &mut Analyzer::DefinitionStore,
       typeStore: &mut Analyzer::TypeStore,
@@ -888,6 +891,7 @@ export namespace Analyzer {
       exprId: Ast::ExpressionId,
       operandId: Ast::ExpressionId,
       span: SourceSpan,
+      prefixOperator: Option<str>,
     ): Option<Analyzer::TypeId> {
       let operandTypeOpt: Option<Analyzer::TypeId> = Analyzer::Typecheck::checkExpr(
         state,
@@ -932,6 +936,11 @@ export namespace Analyzer {
       }
 
       if (!Analyzer::Typecheck::isNumericTypeQuiet(defStore, typeStore, stepType)) {
+        if (let Option::SOME(operatorText) = prefixOperator) {
+          Analyzer::Typecheck::emitInvalidUnaryOperandType(state, defStore, typeStore, symbols, span, operatorText, stepType);
+          return Option::NONE;
+        }
+
         Analyzer::Typecheck::emitDiagnostic(
           state,
           span,
@@ -6743,10 +6752,10 @@ export namespace Analyzer {
           return Option::SOME(elementType);
         },
         Ast::Expression::Node::PostfixIncrement(value) -> {
-          return Analyzer::Typecheck::checkPostfixStep(state, defStore, typeStore, symbols, module, resolvedBodies, exprId, value.operand, value.span);
+          return Analyzer::Typecheck::checkStep(state, defStore, typeStore, symbols, module, resolvedBodies, exprId, value.operand, value.span, Option::NONE);
         },
         Ast::Expression::Node::PostfixDecrement(value) -> {
-          return Analyzer::Typecheck::checkPostfixStep(state, defStore, typeStore, symbols, module, resolvedBodies, exprId, value.operand, value.span);
+          return Analyzer::Typecheck::checkStep(state, defStore, typeStore, symbols, module, resolvedBodies, exprId, value.operand, value.span, Option::NONE);
         },
         Ast::Expression::Node::MemberAccess(value) -> {
           return Analyzer::Typecheck::checkMemberAccessExpr(
@@ -8670,6 +8679,16 @@ export namespace Analyzer {
         return Analyzer::Typecheck::checkNegativeIntegerLiteral(state, defStore, typeStore, symbols, exprId, value, negatedValue, expected);
       }
 
+      // `++x` and `--x` step a place like `x++` does, and the expression
+      // takes the place's type.
+      if (value.operator == Ast::Expression::UnaryOperator::Increment) {
+        return Analyzer::Typecheck::checkStep(state, defStore, typeStore, symbols, module, resolvedBodies, exprId, value.operand, value.span, Option::SOME("++"));
+      }
+
+      if (value.operator == Ast::Expression::UnaryOperator::Decrement) {
+        return Analyzer::Typecheck::checkStep(state, defStore, typeStore, symbols, module, resolvedBodies, exprId, value.operand, value.span, Option::SOME("--"));
+      }
+
       // The reference analyzer checks the operand under the same infer
       // context, so `-1` expected as `i64` types its literal as `i64`.
       let operandTypeOpt: Option<Analyzer::TypeId> = Analyzer::Typecheck::checkExprExpected(state, defStore, typeStore, symbols, module, resolvedBodies, value.operand, expected);
@@ -8708,22 +8727,10 @@ export namespace Analyzer {
           return Option::SOME(operandType);
         },
         Ast::Expression::UnaryOperator::Increment -> {
-          if (!Analyzer::Typecheck::isSupportedNumericType(state, defStore, typeStore, value.span, operandType)) {
-            Analyzer::Typecheck::emitInvalidUnaryOperandType(state, defStore, typeStore, symbols, value.span, "++", operandType);
-            return Option::NONE;
-          }
-
-          Analyzer::Typecheck::recordExprType(state, exprId, operandType);
-          return Option::SOME(operandType);
+          @panic("unreachable: checkUnaryExpr handles `++` through checkStep");
         },
         Ast::Expression::UnaryOperator::Decrement -> {
-          if (!Analyzer::Typecheck::isSupportedNumericType(state, defStore, typeStore, value.span, operandType)) {
-            Analyzer::Typecheck::emitInvalidUnaryOperandType(state, defStore, typeStore, symbols, value.span, "--", operandType);
-            return Option::NONE;
-          }
-
-          Analyzer::Typecheck::recordExprType(state, exprId, operandType);
-          return Option::SOME(operandType);
+          @panic("unreachable: checkUnaryExpr handles `--` through checkStep");
         },
       };
 

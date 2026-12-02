@@ -1094,3 +1094,31 @@ function loweringForOfOverAnInclusiveRangeValueUsesAContinueFlag(): void {
 
   loweringAssertRenderedContains(&rendered, "Let(__for_of_more_0 [mut]) : void");
 }
+
+/// `++x` and `--x` lower to a block that steps the place and yields the new
+/// value, never to an `Error` node: the step used to compile to nothing.
+@test
+function loweringPrefixStepIsNotAnErrorNode(): void {
+  let rendered: String = loweringRender(
+    "function main(): i32 {\n  let mut x: i32 = 5;\n  ++x;\n  --x;\n  let y: i32 = ++x;\n  return y;\n}\n",
+  );
+
+  loweringAssertRenderedOmits(&rendered, "Error");
+  loweringAssertRenderedContains(&rendered, "Assign(Add=)");
+  loweringAssertRenderedContains(&rendered, "Assign(Sub=)");
+  Test::assertSnapshot("lowering-prefix-step", rendered.toStr());
+}
+
+/// A step used for its value reads the old value (postfix) before the write,
+/// and a step through a `&mut T` call evaluates the call into one temporary.
+@test
+function loweringStepValueUsesASingleEvaluatedPlace(): void {
+  let rendered: String = loweringRender(
+    "record Cell {\n  public value: i32;\n\n  public next(&mut self): &mut i32 {\n    return &mut self.value;\n  }\n}\n\nfunction main(): i32 {\n  let mut cell: Cell = Cell { value: 0 };\n  let mut x: i32 = 1;\n  let a: i32 = x++;\n  let b: i32 = cell.next()--;\n  return a + b;\n}\n",
+  );
+
+  loweringAssertRenderedOmits(&rendered, "Error");
+  loweringAssertRenderedContains(&rendered, "_step_old");
+  loweringAssertRenderedContains(&rendered, "_step_reference");
+  Test::assertSnapshot("lowering-step-value", rendered.toStr());
+}

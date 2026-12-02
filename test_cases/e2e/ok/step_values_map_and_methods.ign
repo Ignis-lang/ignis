@@ -1,0 +1,49 @@
+// e2e: std
+import Io from "std::io";
+import HashMap from "std::collections";
+
+record Counter {
+  public n: i32;
+
+  public tick(&mut self): i32 {
+    return self.n++;
+  }
+
+  public pre(&mut self): i32 {
+    return ++self.n;
+  }
+}
+function viaRef(c: &mut Counter): i32 {
+  let a: i32 = c.n++;
+  return a + ++c.n;
+}
+function main(): i32 {
+  let mut numbers: Vector<i32> = Vector::new<i32>();
+  numbers.push(1);
+  numbers.push(2);
+  numbers.push(1);
+  numbers.push(3);
+  numbers.push(1);
+  let mut values: HashMap<i32, i32> = HashMap::new<i32, i32>();
+  for (let number of &numbers) {
+    values.getOrInsert(number, 0)++;
+  }
+  let old: i32 = values.getOrInsert(1, 0)++;
+  let nw: i32 = ++values.getOrInsert(2, 0);
+  let fresh: i32 = values.getOrInsert(9, 7)--;
+  Io::println(`${old} ${nw} ${fresh} ${*values.getOrInsert(1, 0)} ${*values.getOrInsert(9, 0)}`);
+  let mut c: Counter = Counter { n: 0 };
+  let t: i32 = c.tick();
+  let p: i32 = c.pre();
+  let v: i32 = viaRef(&mut c);
+  Io::println(`${t} ${p} ${v} ${c.n}`);
+  let mut arr: i32[3] = [0, 5, 9];
+  let q: i32 = arr[arr[0]++]++;
+  Io::println(`${q} ${arr[0]} ${arr[1]} ${arr[2]}`);
+  let mut s: Vector<String> = Vector::new<String>();
+  s.push(String::create("abc"));
+  let mut j: u64 = 0;
+  let len: u64 = s.get(j++).unwrap().length();
+  Io::println(`${len} ${j}`);
+  return 0;
+}

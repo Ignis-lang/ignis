@@ -1347,8 +1347,20 @@ export namespace Lowering {
           });
         }
 
+        if (unary.operator == Ast::Expression::UnaryOperator::Increment) {
+          return Lowering::lowerStepValue(defStore, typeStore, symbols, module, output, locals, hir, unary.operand, unary.span, Hir::BinaryOperation::Add, true);
+        }
+
+        if (unary.operator == Ast::Expression::UnaryOperator::Decrement) {
+          return Lowering::lowerStepValue(defStore, typeStore, symbols, module, output, locals, hir, unary.operand, unary.span, Hir::BinaryOperation::Sub, true);
+        }
+
+        // Every operator the typechecker accepts maps to a HIR operation or is
+        // a step handled above; reaching the `else` is a compiler bug, and an
+        // `Error` node there would compile to a program that silently does
+        // nothing.
         let Option::SOME(operation) = Lowering::mapUnaryOperator(unary.operator) else {
-          return Lowering::errorNode(hir, typeStore, unary.span);
+          @panic("lowering: unary operator has no HIR operation");
         };
 
         let operand: Hir::HirId = Lowering::lowerExpr(defStore, typeStore, symbols, module, output, locals, hir, unary.operand);
@@ -1607,7 +1619,7 @@ export namespace Lowering {
         });
       },
       Ast::Expression::Node::PostfixIncrement(postfix) -> {
-        return Lowering::lowerPostfixStep(
+        return Lowering::lowerStepValue(
           defStore,
           typeStore,
           symbols,
@@ -1618,10 +1630,11 @@ export namespace Lowering {
           postfix.operand,
           postfix.span,
           Hir::BinaryOperation::Add,
+          false,
         );
       },
       Ast::Expression::Node::PostfixDecrement(postfix) -> {
-        return Lowering::lowerPostfixStep(
+        return Lowering::lowerStepValue(
           defStore,
           typeStore,
           symbols,
@@ -1632,6 +1645,7 @@ export namespace Lowering {
           postfix.operand,
           postfix.span,
           Hir::BinaryOperation::Sub,
+          false,
         );
       },
       Ast::Expression::Node::MemberAccess(memberAccess) -> {
@@ -4378,10 +4392,97 @@ export namespace Lowering {
   /// the payload type is `void`; the decision is made on payload arity here
   /// instead, which is the same rule variant *patterns* already follow in this
   /// module. The bindings carry the resolved payload type.
-  /// Lowers `operand++` / `operand--` to the compound assignment the host
-  /// produces: the target is the lowered operand and the value is a literal
-  /// one typed like the operand.
-  function lowerPostfixStep(
+  /// Lowers an expression whose value nobody reads. A step (`x++`, `--x`)
+  /// becomes the bare compound assignment, so a `for` update or a statement
+  /// does not pay for the old or new value it never uses; anything else lowers
+  /// as `lowerExpr` does.
+  function lowerExprDiscarded(
+    defStore: &mut Analyzer::DefinitionStore,
+    typeStore: &mut Analyzer::TypeStore,
+    symbols: &mut Analyzer::SymbolTable,
+    module: &Ast::Module,
+    output: &Analyzer::AnalyzerOutput,
+    locals: &mut Lowering::LocalMap,
+    hir: &mut Hir::HirStore,
+    exprId: Ast::ExpressionId,
+  ): Hir::HirId {
+    if (let Option::SOME(node) = module.expressions.get(exprId)) {
+      match (node) {
+        Ast::Expression::Node::PostfixIncrement(step) -> {
+          return Lowering::lowerStepAssign(defStore, typeStore, symbols, module, output, locals, hir, step.operand, step.span, Hir::BinaryOperation::Add);
+        },
+        Ast::Expression::Node::PostfixDecrement(step) -> {
+          return Lowering::lowerStepAssign(defStore, typeStore, symbols, module, output, locals, hir, step.operand, step.span, Hir::BinaryOperation::Sub);
+        },
+        Ast::Expression::Node::Unary(unary) -> {
+          if (unary.operator == Ast::Expression::UnaryOperator::Increment) {
+            return Lowering::lowerStepAssign(defStore, typeStore, symbols, module, output, locals, hir, unary.operand, unary.span, Hir::BinaryOperation::Add);
+          }
+
+          if (unary.operator == Ast::Expression::UnaryOperator::Decrement) {
+            return Lowering::lowerStepAssign(defStore, typeStore, symbols, module, output, locals, hir, unary.operand, unary.span, Hir::BinaryOperation::Sub);
+          }
+        },
+        _ -> {},
+      };
+    }
+
+    return Lowering::lowerExpr(defStore, typeStore, symbols, module, output, locals, hir, exprId);
+  }
+
+  /// The place a step (`++` or `--`) writes: the lowered operand, wrapped in a
+  /// dereference when it is a `&mut T` local or a call returning one, so the
+  /// `T` it refers to is stepped and a call still runs once.
+  function lowerStepPlace(
+    defStore: &mut Analyzer::DefinitionStore,
+    typeStore: &mut Analyzer::TypeStore,
+    symbols: &mut Analyzer::SymbolTable,
+    module: &Ast::Module,
+    output: &Analyzer::AnalyzerOutput,
+    locals: &mut Lowering::LocalMap,
+    hir: &mut Hir::HirStore,
+    operandId: Ast::ExpressionId,
+  ): Hir::HirId {
+    let loweredOperand: Hir::HirId = Lowering::lowerExpr(defStore, typeStore, symbols, module, output, locals, hir, operandId);
+
+    return Lowering::implicitMutRefAssignmentTarget(defStore, typeStore, module, hir, operandId, loweredOperand);
+  }
+
+  /// `place op= 1`, the one literal typed like the place. The expression has
+  /// no value.
+  function stepAssignNode(
+    typeStore: &mut Analyzer::TypeStore,
+    hir: &mut Hir::HirStore,
+    place: Hir::HirId,
+    placeType: Analyzer::TypeId,
+    span: SourceSpan,
+    operation: Hir::BinaryOperation,
+  ): Hir::HirId {
+    let mut oneHirRef: &mut Hir::HirStore = hir;
+    let one: Hir::HirId = oneHirRef.alloc(Hir::HirNode {
+      kind: Hir::HirKind::Literal(Hir::LiteralValue::Int32(1)),
+      span: span,
+      typeId: placeType,
+    });
+
+    let voidTypeId: Analyzer::TypeId = Lowering::voidType(typeStore);
+
+    let mut hirRef: &mut Hir::HirStore = hir;
+    return hirRef.alloc(Hir::HirNode {
+      kind: Hir::HirKind::Assign(Hir::HirAssign {
+        target: place,
+        value: one,
+        operation: Option::SOME(operation),
+      }),
+      span: span,
+      typeId: voidTypeId,
+    });
+  }
+
+  /// Lowers `operand++` / `operand--` / `++operand` / `--operand` used as a
+  /// statement to the compound assignment the host produces: the target is the
+  /// lowered operand and the value is a literal one typed like the operand.
+  function lowerStepAssign(
     defStore: &mut Analyzer::DefinitionStore,
     typeStore: &mut Analyzer::TypeStore,
     symbols: &mut Analyzer::SymbolTable,
@@ -4393,11 +4494,7 @@ export namespace Lowering {
     span: SourceSpan,
     operation: Hir::BinaryOperation,
   ): Hir::HirId {
-    let loweredOperand: Hir::HirId = Lowering::lowerExpr(defStore, typeStore, symbols, module, output, locals, hir, operandId);
-
-    // A `&mut T` local or call steps the `T` it refers to; the dereference
-    // wraps the single lowered operand, so a call still runs once.
-    let target: Hir::HirId = Lowering::implicitMutRefAssignmentTarget(defStore, typeStore, module, hir, operandId, loweredOperand);
+    let target: Hir::HirId = Lowering::lowerStepPlace(defStore, typeStore, symbols, module, output, locals, hir, operandId);
     let mut operandType: Analyzer::TypeId = Lowering::exprTypeOrVoid(typeStore, &output.typecheck, operandId);
 
     let hirReader: &mut Hir::HirStore = hir;
@@ -4405,24 +4502,224 @@ export namespace Lowering {
       operandType = targetNode.typeId;
     }
 
+    return Lowering::stepAssignNode(typeStore, hir, target, operandType, span, operation);
+  }
+
+  /// A fresh node reading the same variable (or the dereference of one) as
+  /// `place`, so the read and the write of a step are separate HIR nodes.
+  /// `NONE` when the place is anything else: only a name can be read twice
+  /// without running its evaluation twice.
+  function repeatNamedPlace(hir: &mut Hir::HirStore, place: Hir::HirId): Option<Hir::HirId> {
+    let hirReader: &mut Hir::HirStore = hir;
+    let Option::SOME(node) = hirReader.get(place) else {
+      return Option::NONE;
+    };
+
+    let span: SourceSpan = node.span;
+    let typeId: Analyzer::TypeId = node.typeId;
+    let mut variable: Option<Analyzer::DefinitionId> = Option::NONE;
+    let mut dereferenced: Option<Hir::HirId> = Option::NONE;
+
+    if (let Hir::HirKind::Variable(definition) = &node.kind) {
+      variable = Option::SOME(definition);
+    }
+
+    if (let Hir::HirKind::Dereference(inner) = &node.kind) {
+      dereferenced = Option::SOME(inner);
+    }
+
+    if (let Option::SOME(definition) = variable) {
+      let mut hirRef: &mut Hir::HirStore = hir;
+      return Option::SOME(hirRef.alloc(Hir::HirNode {
+        kind: Hir::HirKind::Variable(definition),
+        span: span,
+        typeId: typeId,
+      }));
+    }
+
+    if (let Option::SOME(inner) = dereferenced) {
+      let mut innerIsVariable: boolean = false;
+      let innerReader: &mut Hir::HirStore = hir;
+      if (let Option::SOME(innerNode) = innerReader.get(inner)) {
+        if (let Hir::HirKind::Variable(_) = &innerNode.kind) {
+          innerIsVariable = true;
+        }
+      }
+
+      if (innerIsVariable) {
+        if (let Option::SOME(repeatedInner) = Lowering::repeatNamedPlace(hir, inner)) {
+          let mut hirRef: &mut Hir::HirStore = hir;
+          return Option::SOME(hirRef.alloc(Hir::HirNode {
+            kind: Hir::HirKind::Dereference(repeatedInner),
+            span: span,
+            typeId: typeId,
+          }));
+        }
+      }
+    }
+
+    return Option::NONE;
+  }
+
+  /// Lowers a step that produces a value: `operand++` yields the old value and
+  /// `++operand` the new one, each a block over the place it steps.
+  ///
+  /// A named place (a variable, or the dereference of a `&mut T` variable) is
+  /// read and written by separate nodes. Any other place (a field, an index, a
+  /// call returning `&mut T`) is evaluated once into a `&mut T` temporary that
+  /// every read and write goes through, so an index expression or a call with
+  /// effects runs once.
+  function lowerStepValue(
+    defStore: &mut Analyzer::DefinitionStore,
+    typeStore: &mut Analyzer::TypeStore,
+    symbols: &mut Analyzer::SymbolTable,
+    module: &Ast::Module,
+    output: &Analyzer::AnalyzerOutput,
+    locals: &mut Lowering::LocalMap,
+    hir: &mut Hir::HirStore,
+    operandId: Ast::ExpressionId,
+    span: SourceSpan,
+    operation: Hir::BinaryOperation,
+    prefix: boolean,
+  ): Hir::HirId {
+    let place: Hir::HirId = Lowering::lowerStepPlace(defStore, typeStore, symbols, module, output, locals, hir, operandId);
     let voidTypeId: Analyzer::TypeId = Lowering::voidType(typeStore);
 
-    let mut oneHirRef: &mut Hir::HirStore = hir;
-    let one: Hir::HirId = oneHirRef.alloc(Hir::HirNode {
-      kind: Hir::HirKind::Literal(Hir::LiteralValue::Int32(1)),
-      span: span,
-      typeId: operandType,
-    });
+    let mut placeType: Analyzer::TypeId = Lowering::exprTypeOrVoid(typeStore, &output.typecheck, operandId);
+    let mut dereferencedInner: Option<Hir::HirId> = Option::NONE;
+    let hirReader: &mut Hir::HirStore = hir;
+    if (let Option::SOME(placeNode) = hirReader.get(place)) {
+      placeType = placeNode.typeId;
+      if (let Hir::HirKind::Dereference(inner) = &placeNode.kind) {
+        dereferencedInner = Option::SOME(inner);
+      }
+    }
 
-    let mut hirRef: &mut Hir::HirStore = hir;
-    return hirRef.alloc(Hir::HirNode {
-      kind: Hir::HirKind::Assign(Hir::HirAssign {
-        target: target,
-        value: one,
-        operation: Option::SOME(operation),
+    let mut statements: Vector<Hir::HirId> = Vector::new<Hir::HirId>();
+
+    // `writePlace` is the lowered operand when it is a name; otherwise the
+    // temporary's dereference. `readPlace` is a separate node for the reads.
+    let mut writePlace: Hir::HirId = place;
+    let mut readPlace: Option<Hir::HirId> = Lowering::repeatNamedPlace(hir, place);
+    let mut referenceType: Analyzer::TypeId = voidTypeId;
+
+    if (readPlace.isNone()) {
+      // The temporary holds a `&mut T`: the call's own result when the place
+      // is a dereference of one, otherwise a borrow of the place.
+      let mut initializer: Hir::HirId = place;
+      referenceType = Lowering::voidType(typeStore);
+
+      if (let Option::SOME(inner) = dereferencedInner) {
+        initializer = inner;
+        let innerReader: &mut Hir::HirStore = hir;
+        if (let Option::SOME(innerNode) = innerReader.get(inner)) {
+          referenceType = innerNode.typeId;
+        }
+      } else {
+        let mut typeStoreRef: &mut Analyzer::TypeStore = typeStore;
+        referenceType = typeStoreRef.mutableReference(placeType);
+
+        let mut borrowHirRef: &mut Hir::HirStore = hir;
+        initializer = borrowHirRef.alloc(Hir::HirNode {
+          kind: Hir::HirKind::Reference(Hir::HirReference {
+            expression: place,
+            mutable: true,
+          }),
+          span: span,
+          typeId: referenceType,
+        });
+      }
+
+      let temporary: Analyzer::DefinitionId = Lowering::declareTryBinding(defStore, symbols, "_step_reference", referenceType);
+
+      let mut letHirRef: &mut Hir::HirStore = hir;
+      statements.push(letHirRef.alloc(Hir::HirNode {
+        kind: Hir::HirKind::Let(Hir::HirLet {
+          name: temporary,
+          value: Option::SOME(initializer),
+          forOfIterable: false,
+        }),
+        span: span,
+        typeId: voidTypeId,
+      }));
+
+      writePlace = Lowering::derefTemporary(hir, temporary, referenceType, placeType, span);
+      readPlace = Option::SOME(Lowering::derefTemporary(hir, temporary, referenceType, placeType, span));
+    }
+
+    let Option::SOME(read) = readPlace else {
+      @panic("lowering: step place has no read node");
+    };
+
+    let mut tail: Hir::HirId = read;
+
+    if (prefix) {
+      let mut assignHirRef: &mut Hir::HirStore = hir;
+      let assign: Hir::HirId = Lowering::stepAssignNode(typeStore, hir, writePlace, placeType, span, operation);
+      statements.push(assignHirRef.alloc(Hir::HirNode {
+        kind: Hir::HirKind::ExpressionStatement(assign),
+        span: span,
+        typeId: voidTypeId,
+      }));
+    } else {
+      let oldValue: Analyzer::DefinitionId = Lowering::declareTryBinding(defStore, symbols, "_step_old", placeType);
+
+      let mut letHirRef: &mut Hir::HirStore = hir;
+      statements.push(letHirRef.alloc(Hir::HirNode {
+        kind: Hir::HirKind::Let(Hir::HirLet {
+          name: oldValue,
+          value: Option::SOME(read),
+          forOfIterable: false,
+        }),
+        span: span,
+        typeId: voidTypeId,
+      }));
+
+      let assign: Hir::HirId = Lowering::stepAssignNode(typeStore, hir, writePlace, placeType, span, operation);
+      let mut assignHirRef: &mut Hir::HirStore = hir;
+      statements.push(assignHirRef.alloc(Hir::HirNode {
+        kind: Hir::HirKind::ExpressionStatement(assign),
+        span: span,
+        typeId: voidTypeId,
+      }));
+
+      tail = assignHirRef.alloc(Hir::HirNode {
+        kind: Hir::HirKind::Variable(oldValue),
+        span: span,
+        typeId: placeType,
+      });
+    }
+
+    let mut blockHirRef: &mut Hir::HirStore = hir;
+    return blockHirRef.alloc(Hir::HirNode {
+      kind: Hir::HirKind::Block(Hir::HirBlock {
+        statements: statements,
+        expression: Option::SOME(tail),
       }),
       span: span,
-      typeId: voidTypeId,
+      typeId: placeType,
+    });
+  }
+
+  /// `*temporary`, the `T` behind a step's `&mut T` temporary.
+  function derefTemporary(
+    hir: &mut Hir::HirStore,
+    temporary: Analyzer::DefinitionId,
+    referenceType: Analyzer::TypeId,
+    placeType: Analyzer::TypeId,
+    span: SourceSpan,
+  ): Hir::HirId {
+    let mut hirRef: &mut Hir::HirStore = hir;
+    let reference: Hir::HirId = hirRef.alloc(Hir::HirNode {
+      kind: Hir::HirKind::Variable(temporary),
+      span: span,
+      typeId: referenceType,
+    });
+
+    return hirRef.alloc(Hir::HirNode {
+      kind: Hir::HirKind::Dereference(reference),
+      span: span,
+      typeId: placeType,
     });
   }
 
@@ -7431,7 +7728,7 @@ export namespace Lowering {
         );
       },
       Ast::Statement::Node::Expression(exprStmt) -> {
-        let loweredExpr: Hir::HirId = Lowering::lowerExpr(defStore, typeStore, symbols, module, output, locals, hir, exprStmt.expression);
+        let loweredExpr: Hir::HirId = Lowering::lowerExprDiscarded(defStore, typeStore, symbols, module, output, locals, hir, exprStmt.expression);
         let exprType: Analyzer::TypeId = Lowering::exprTypeOrVoid(typeStore, &output.typecheck, exprStmt.expression);
 
         let mut hirRef: &mut Hir::HirStore = hir;
@@ -7547,7 +7844,7 @@ export namespace Lowering {
 
         let mut update: Option<Hir::HirId> = Option::NONE;
         if (let Option::SOME(updateId) = forStmt.update) {
-          update = Option::SOME(Lowering::lowerExpr(defStore, typeStore, symbols, module, output, locals, hir, updateId));
+          update = Option::SOME(Lowering::lowerExprDiscarded(defStore, typeStore, symbols, module, output, locals, hir, updateId));
         }
 
         let body: Hir::HirId = Lowering::lowerStmt(defStore, typeStore, symbols, module, output, locals, hir, forStmt.body);

@@ -1,0 +1,112 @@
+// `++` and `--` on field and index places, a `&mut T` local, a dereference and
+// a call returning `&mut T`: prefix yields the new value, postfix the old one,
+// and the place is evaluated once.
+record Cell {
+  public value: i32;
+  public ratio: f64;
+  public calls: i32;
+
+  public next(&mut self): &mut i32 {
+    self.calls += 1;
+    return &mut self.value;
+  }
+}
+
+function bump(reference: &mut i32): i32 {
+  let before: i32 = reference++;
+  let after: i32 = ++reference;
+  return before * 100 + after;
+}
+
+function lower(reference: &mut i32): i32 {
+  let before: i32 = reference--;
+  let after: i32 = --reference;
+  return before * 100 + after;
+}
+
+function pick(counter: &mut i32): u64 {
+  counter++;
+  return 1;
+}
+
+function main(): i32 {
+  let mut cell: Cell = Cell { value: 10, ratio: 0.5, calls: 0 };
+
+  let fieldOld: i32 = cell.value++;
+  let fieldNew: i32 = ++cell.value;
+  if (fieldOld != 10 || fieldNew != 12 || cell.value != 12) {
+    return 1;
+  }
+  let fieldDownOld: i32 = cell.value--;
+  let fieldDownNew: i32 = --cell.value;
+  if (fieldDownOld != 12 || fieldDownNew != 10 || cell.value != 10) {
+    return 2;
+  }
+  let ratioOld: f64 = cell.ratio++;
+  let ratioNew: f64 = ++cell.ratio;
+  if (ratioOld != 0.5 || ratioNew != 2.5 || cell.ratio != 2.5) {
+    return 3;
+  }
+  cell.value++;
+  ++cell.value;
+  cell.value--;
+  --cell.value;
+  if (cell.value != 10) {
+    return 4;
+  }
+
+  let mut values: i32[3] = [1, 2, 3];
+  let mut counter: i32 = 0;
+
+  let indexOld: i32 = values[pick(&mut counter)]++;
+  let indexNew: i32 = ++values[pick(&mut counter)];
+  if (indexOld != 2 || indexNew != 4 || values[1] != 4 || counter != 2) {
+    return 5;
+  }
+  let indexDownOld: i32 = values[pick(&mut counter)]--;
+  let indexDownNew: i32 = --values[pick(&mut counter)];
+  if (indexDownOld != 4 || indexDownNew != 2 || values[1] != 2 || counter != 4) {
+    return 6;
+  }
+  values[0]++;
+  ++values[2];
+  if (values[0] != 2 || values[2] != 4) {
+    return 7;
+  }
+
+  let mut number: i32 = 10;
+  if (bump(&mut number) != 1012 || number != 12) {
+    return 8;
+  }
+  if (lower(&mut number) != 1210 || number != 10) {
+    return 9;
+  }
+
+  let pointer: &mut i32 = &mut number;
+  let derefOld: i32 = (*pointer)++;
+  let derefNew: i32 = ++*pointer;
+  if (derefOld != 10 || derefNew != 12 || number != 12) {
+    return 10;
+  }
+
+  let mut other: Cell = Cell { value: 0, calls: 0, ratio: 0.0 };
+  let callOld: i32 = other.next()++;
+  let callNew: i32 = ++other.next();
+  let callDownOld: i32 = other.next()--;
+  let callDownNew: i32 = --other.next();
+  if (callOld != 0 || callNew != 2 || callDownOld != 2 || callDownNew != 0) {
+    return 11;
+  }
+  if (other.calls != 4 || other.value != 0) {
+    return 12;
+  }
+  other.next()++;
+  ++other.next();
+  other.next()--;
+  --other.next();
+  if (other.calls != 8 || other.value != 0) {
+    return 13;
+  }
+
+  return 0;
+}
