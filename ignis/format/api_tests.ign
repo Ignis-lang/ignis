@@ -1547,3 +1547,24 @@ function apiKeepsATrailingClosureCallInsideAConditionAsWritten(): void {
 
   assertFormatsTo(canonical, canonical);
 }
+
+@test
+function apiKeepsTheRightSideOfASinglePipeThatExceedsTheLineWidth(): void {
+  assertFormatsTo(
+    "function f(): void {\n  values.intoEntries().fold(0, (acc: i32, entry: &Entry<i32, i32>): i32 -> acc * entry.value) |> printPart;\n}\n",
+    "function f(): void {\n  values.intoEntries().fold(0, (acc: i32, entry: &Entry<i32, i32>): i32 -> acc * entry.value)\n    |> printPart;\n}\n"
+  );
+}
+
+@test
+function apiKeepsThePipeAfterAMethodChainWithLongLambdas(): void {
+  assertFormatsTo(
+    "function part1(): void {\n  values.intoEntries()\n    .sorted((a: &Entry<i32, i32>, b: &Entry<i32, i32>): i32 -> b.value - a.value)\n    .take(3)\n    .fold(0, (acc: i32, entry: &Entry<i32, i32>): i32 -> acc * entry.value)\n    |> printPart(\"Part 1\", _);\n}\n",
+    "function part1(): void {\n  values.intoEntries()\n    .sorted((a: &Entry<i32, i32>, b: &Entry<i32, i32>): i32 -> b.value - a.value)\n    .take(3)\n    .fold(0, (acc: i32, entry: &Entry<i32, i32>): i32 -> acc * entry.value)\n    |> printPart(\"Part 1\", _);\n}\n"
+  );
+}
+
+@test
+function apiKeepsAShortSinglePipeOnOneLine(): void {
+  assertFormatsTo("function f(): void {\n  a |> b;\n}\n", "function f(): void {\n  a |> b;\n}\n");
+}
