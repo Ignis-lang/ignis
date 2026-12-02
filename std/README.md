@@ -178,7 +178,8 @@ function main(): i32 {
 
 - `Vector<T>` — growable contiguous storage. Implements `Drop` and `Clone`.
 - Growth: geometric (`capacity *= 2`, minimum 1).
-- Higher-order: `forEach`, `forEachMut`, `filter`, `any`, `all`, `findIndex`, `count`, `reduce`, `map`, `flatMap`.
+- Higher-order: `forEach`, `forEachMut`, `filter`, `any`, `all`, `findIndex`, `count`, `reduce`, `map`, `flatMap`. `filter`, `reduce`, `sorted` and `take` consume the vector; clone it first to keep the original.
+- Numeric aggregates (free functions per numeric type): `sum`, `product`, `min`, `max`, `average`.
 
 ### `std::sort`
 

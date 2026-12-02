@@ -433,3 +433,130 @@ function sortedChainsIntoTakeAndFoldForTheTopThree(): void {
 
   Test::assertEq<i32>(total, 120);
 }
+
+@test
+function filterConsumesTheVectorAndDropsEachElementExactlyOnce(): void {
+  let mut drops: i32 = 0;
+
+  {
+    let mut values: Vector<Tracker> = Vector::new<Tracker>();
+    values.push(Tracker { counter: (&mut drops) as *mut i32, marker: 1 });
+    values.push(Tracker { counter: (&mut drops) as *mut i32, marker: 2 });
+    values.push(Tracker { counter: (&mut drops) as *mut i32, marker: 3 });
+    values.push(Tracker { counter: (&mut drops) as *mut i32, marker: 4 });
+
+    let kept: Vector<Tracker> = values.filter((tracker: &Tracker): boolean -> {
+      return tracker.marker % 2 == 1;
+    });
+
+    Test::assertEq<u64>(kept.length(), 2);
+    Test::assertEq<i32>(kept.get(0).unwrap().marker, 1);
+    Test::assertEq<i32>(kept.get(1).unwrap().marker, 3);
+
+    // The rejected elements were dropped by `filter`, in order, and nothing else yet.
+    Test::assertEq<i32>(drops, 24);
+  }
+
+  // The kept elements are dropped once, by the result.
+  Test::assertEq<i32>(drops, 2413);
+}
+
+@test
+function filterKeepsOwnedStringsWithoutSharingBuffers(): void {
+  let mut words: Vector<String> = Vector::new<String>();
+  words.push(String::create("alpha"));
+  words.push(String::create(""));
+  words.push(String::create("beta"));
+
+  let kept: Vector<String> = words.filter((word: &String): boolean -> {
+    return word.length() > 0;
+  });
+
+  Test::assertEq<u64>(kept.length(), 2);
+  Test::assert(kept.get(0).unwrap().equals("alpha"));
+  Test::assert(kept.get(1).unwrap().equals("beta"));
+}
+
+@test
+function reduceConsumesTheVectorAndDropsEachElementExactlyOnce(): void {
+  let mut drops: i32 = 0;
+
+  {
+    let mut values: Vector<Tracker> = Vector::new<Tracker>();
+    values.push(Tracker { counter: (&mut drops) as *mut i32, marker: 1 });
+    values.push(Tracker { counter: (&mut drops) as *mut i32, marker: 2 });
+    values.push(Tracker { counter: (&mut drops) as *mut i32, marker: 3 });
+
+    let total: Option<Tracker> = values.reduce((acc: Tracker, item: &Tracker): Tracker -> {
+      let mut next: Tracker = acc;
+      next.marker = next.marker + item.marker;
+      return next;
+    });
+
+    Test::assertEq<i32>(total.unwrap().marker, 6);
+  }
+
+  // Elements 2 and 3 dropped once each after being folded in, then the accumulator (marker 6).
+  Test::assertEq<i32>(drops, 236);
+}
+
+@test
+function reduceOfEmptyVectorIsNone(): void {
+  let values: Vector<String> = Vector::new<String>();
+
+  let result: Option<String> = values.reduce((acc: String, item: &String): String -> {
+    return acc;
+  });
+
+  Test::assert(result.isNone());
+}
+
+@test
+function reduceJoinsOwnedStrings(): void {
+  let mut words: Vector<String> = Vector::new<String>();
+  words.push(String::create("a"));
+  words.push(String::create("b"));
+  words.push(String::create("c"));
+
+  let joined: Option<String> = words.reduce((acc: String, item: &String): String -> {
+    return acc.concat(item);
+  });
+
+  Test::assert(joined.unwrap().equals("abc"));
+}
+
+@test
+function sortOfOwnedStringsKeepsEveryBufferOwnedOnce(): void {
+  let mut words: Vector<String> = Vector::new<String>();
+  words.push(String::create("pear"));
+  words.push(String::create("apple"));
+  words.push(String::create("fig"));
+
+  words.sort((a: &String, b: &String): i32 -> {
+    return a.length() as i32 - b.length() as i32;
+  });
+
+  Test::assert(words.get(0).unwrap().equals("fig"));
+  Test::assert(words.get(1).unwrap().equals("pear"));
+  Test::assert(words.get(2).unwrap().equals("apple"));
+}
+
+@test
+function sortDropsEachElementExactlyOnce(): void {
+  let mut drops: i32 = 0;
+
+  {
+    let mut values: Vector<Tracker> = Vector::new<Tracker>();
+    values.push(Tracker { counter: (&mut drops) as *mut i32, marker: 3 });
+    values.push(Tracker { counter: (&mut drops) as *mut i32, marker: 1 });
+    values.push(Tracker { counter: (&mut drops) as *mut i32, marker: 2 });
+
+    values.sort((a: &Tracker, b: &Tracker): i32 -> {
+      return a.marker - b.marker;
+    });
+
+    Test::assertEq<i32>(drops, 0);
+  }
+
+  Test::assertEq<i32>(drops, 123);
+}

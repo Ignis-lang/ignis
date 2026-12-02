@@ -52,12 +52,12 @@
 //! |------------- |-----------------------------------------------|---------------------------------------|
 //! | `forEach`    | `(&T) -> void`                                | Iterate elements by immutable ref     |
 //! | `forEachMut` | `(&mut T) -> void`                            | Iterate elements by mutable ref       |
-//! | `filter`     | `(&T) -> boolean` → `Vector<T>`               | Keep matching elements                |
+//! | `filter`     | `(self, (&T) -> boolean)` → `Vector<T>`       | Keep matching elements, consuming     |
 //! | `any`        | `(&T) -> boolean` → `boolean`                 | Short-circuit existential check       |
 //! | `all`        | `(&T) -> boolean` → `boolean`                 | Short-circuit universal check         |
 //! | `findIndex`  | `(&T) -> boolean` → `Option<u64>`             | Index of first match                  |
 //! | `count`      | `(&T) -> boolean` → `u64`                     | Count matching elements               |
-//! | `reduce`     | `(T, &T) -> T` → `Option<T>`                 | Fold without initial value            |
+//! | `reduce`     | `(self, (T, &T) -> T)` → `Option<T>`         | Fold without initial value, consuming |
 //! | `sort`       | `(&T, &T) -> i32`                             | In-place insertion sort               |
 //! | `map<U>`     | `(&T) -> U` → `Vector<U>`                    | Transform each element                |
 //! | `fold<U>`    | `U, (U, &T) -> U` → `U`                      | Fold with initial value               |
@@ -65,6 +65,10 @@
 //! | `take`       | `(self, u64)` → `Vector<T>`                  | Keep the first `n` elements, consuming |
 //!
 //! All callbacks are `@noescape`: the closure must not outlive the method call.
+//!
+//! `filter`, `reduce`, `sorted` and `take` consume the vector, so they are sound for
+//! element types that are not Copy (`String`). Clone the vector first when the original
+//! is still needed afterwards.
 //!
 //! ## Numeric Aggregates
 //!
@@ -499,6 +503,13 @@ export record Vector<@owns T> {
   /// A new `Vector<T>` containing only the matching elements.
   /// The caller owns the returned vector.
   ///
+  /// # Ownership
+  ///
+  /// Consumes `self`: kept elements are moved into the result and rejected
+  /// elements are dropped exactly once. This keeps the method sound for
+  /// element types that are not Copy (`String`); clone the vector first when
+  /// the original is still needed.
+  ///
   /// # Example
   ///
   /// ```ignis
@@ -514,15 +525,22 @@ export record Vector<@owns T> {
   /// });
   /// // evens is [2, 4]
   /// ```
-  public filter(&self, @noescape predicate: (&T) -> boolean): Vector<T> {
+  public filter(self, @noescape predicate: (&T) -> boolean): Vector<T> {
+    let mut source: Vector<T> = self;
     let mut result: Vector<T> = Vector::new<T>();
     let mut i: u64 = 0;
-    while (i < self.length) {
-      if (predicate(&self.data[i])) {
-        result.push(self.data[i]);
+    while (i < source.length) {
+      if (predicate(&source.data[i])) {
+        // Moved: `source` forgets it below, so only `result` owns it.
+        result.push(source.data[i]);
+      } else {
+        @dropInPlace<T>((&mut source.data[i]) as *mut T);
       }
       i += 1;
     }
+
+    // Every element was moved out or dropped; `source` only frees its storage.
+    source.length = 0;
     return result;
   }
 
@@ -676,9 +694,11 @@ export record Vector<@owns T> {
 
   /// Folds the vector left-to-right without an explicit initial value.
   ///
-  /// The first element is **copied** as the initial accumulator. Then `f`
-  /// is called for each subsequent element with `(accumulator, &element)`,
-  /// and its return value becomes the new accumulator.
+  /// Consumes `self`. The first element is **moved** into the initial
+  /// accumulator. Then `f` is called for each subsequent element with
+  /// `(accumulator, &element)`, and its return value becomes the new
+  /// accumulator; each of those elements is dropped once after `f` returns.
+  /// Clone the vector first when the original is still needed.
   ///
   /// Returns `Option::NONE` for an empty vector.
   ///
@@ -719,17 +739,21 @@ export record Vector<@owns T> {
   ///
   /// Use `fold<U>` if you need an explicit initial value or a different
   /// return type.
-  public reduce(&self, @noescape f: (T, &T) -> T): Option<T> {
-    if (self.length == 0) {
+  public reduce(self, @noescape f: (T, &T) -> T): Option<T> {
+    let mut source: Vector<T> = self;
+    if (source.length == 0) {
       return Option::NONE;
     }
 
-    let mut acc: T = self.data[0];
+    // The first element is moved into the accumulator; `source` forgets it below.
+    let mut acc: T = source.data[0];
     let mut i: u64 = 1;
-    while (i < self.length) {
-      acc = f(acc, &self.data[i]);
+    while (i < source.length) {
+      acc = f(acc, &source.data[i]);
+      @dropInPlace<T>((&mut source.data[i]) as *mut T);
       i += 1;
     }
+    source.length = 0;
     return Option::SOME(acc);
   }
 
