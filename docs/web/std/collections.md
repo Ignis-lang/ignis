@@ -180,8 +180,9 @@ function main(): i32 {
 
 ## HashMap
 
-`HashMap<K, V>` needs keys that implement `Hash` and `Eq`. The integer types do. `String` does not
-declare `Hash` yet, so it cannot be a key; use it as a value, or define your own key record as in
+`HashMap<K, V>` needs keys that implement `Hash` and `Eq`. The integer types, `boolean`, `char`,
+`str` and `String` do, and a `String` key matches by content: two strings built separately with the
+same text are the same key. For your own key type, define a record as in
 [data structures](/docs/std/data-structures). `insert` returns the previous value as an `Option`, and
 `get` and `getMut` return an `Option` of a reference.
 
@@ -209,6 +210,24 @@ function main(): i32 {
 
     Io::println(stock.get(&9).isNone() ? "no item 9" : "item 9"); // no item 9
     Io::println(String::create(names.length())); // 2
+
+    return 0;
+}
+```
+
+A `String` key works the same way. Lookups take a reference to any string with the same content:
+
+```ignis
+import Io from "std::io";
+import HashMap from "std::collections";
+
+function main(): i32 {
+    let mut stock: HashMap<String, i32> = HashMap::new<String, i32>();
+    stock.insert(String::create("apples"), 5);
+
+    let mut name: String = String::create("app");
+    name.push(&String::create("les"));
+    Io::println(String::create(*stock.get(&name).unwrap())); // 5
 
     return 0;
 }

@@ -498,3 +498,74 @@ function entriesCopiesEveryPairAndKeepsTheMap(): void {
   Test::assertEq<u64>(values.length(), 3);
   Test::assertEq<i32>(*values.get(&2).unwrap(), 20);
 }
+
+@test
+function stringKeysMatchByContentAcrossBuffers(): void {
+  let mut values: HashMap<String, i32> = HashMap::new<String, i32>();
+  let mut first: String = String::create("ap");
+  first.push(&String::create("ple"));
+  values.insert(first, 1);
+
+  let lookup: String = String::create("apple");
+  Test::assertEq<i32>(*values.get(&lookup).unwrap(), 1);
+  Test::assertEq<boolean>(values.containsKey(&lookup), true);
+  Test::assertEq<boolean>(values.containsKey(&String::create("pear")), false);
+
+  let replaced: Option<i32> = values.insert(String::create("apple"), 2);
+  Test::assertEq<i32>(replaced.unwrap(), 1);
+  Test::assertEq<u64>(values.length(), 1);
+
+  *values.getOrInsert(String::create("apple"), 0) += 10;
+  Test::assertEq<i32>(*values.get(&lookup).unwrap(), 12);
+
+  let removed: Option<i32> = values.remove(&lookup);
+  Test::assertEq<i32>(removed.unwrap(), 12);
+  Test::assertEq<u64>(values.length(), 0);
+  Test::assertEq<boolean>(values.get(&lookup).isNone(), true);
+}
+
+@test
+function stringKeysCountWords(): void {
+  let words: Vector<String> = String::create("a b a c b a").split(' ');
+  let mut counts: HashMap<String, i32> = HashMap::new<String, i32>();
+
+  for (let word: &String of &words) {
+    let count: &mut i32 = counts.getOrInsert(word.clone(), 0);
+    count += 1;
+  }
+
+  Test::assertEq<u64>(counts.length(), 3);
+  Test::assertEq<i32>(*counts.get(&String::create("a")).unwrap(), 3);
+  Test::assertEq<i32>(*counts.get(&String::create("b")).unwrap(), 2);
+  Test::assertEq<i32>(*counts.get(&String::create("c")).unwrap(), 1);
+}
+
+@test
+function stringKeysSurviveIntoEntries(): void {
+  let mut values: HashMap<String, String> = HashMap::new<String, String>();
+  values.insert(String::create("alpha-long-key"), String::create("one-long-value"));
+  values.insert(String::create("beta-long-key"), String::create("two-long-value"));
+
+  let pairs: Vector<Entry<String, String>> = values.intoEntries();
+
+  Test::assertEq<u64>(pairs.length(), 2);
+  let mut keyLength: u64 = 0;
+  for (let pair: &Entry<String, String> of &pairs) {
+    keyLength += pair.key.length();
+  }
+  Test::assertEq<u64>(keyLength, 27);
+}
+
+@test
+function hashSetOfStringsTestsMembershipByContent(): void {
+  let mut seen: HashSet<String> = HashSet::new<String>();
+  Test::assertEq<boolean>(seen.insert(String::create("x1")), true);
+  Test::assertEq<boolean>(seen.insert(String::create("x1")), false);
+  Test::assertEq<boolean>(seen.insert(String::create("x2")), true);
+
+  Test::assertEq<boolean>(seen.contains(&String::create("x1")), true);
+  Test::assertEq<boolean>(seen.contains(&String::create("x3")), false);
+  Test::assertEq<boolean>(seen.remove(&String::create("x1")), true);
+  Test::assertEq<boolean>(seen.contains(&String::create("x1")), false);
+  Test::assertEq<u64>(seen.length(), 1);
+}

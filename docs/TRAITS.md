@@ -364,7 +364,8 @@ a function, a method, a record or an enum:
   an error (A0279).
 - A type parameter satisfies a bound only when it declares the same bound itself.
 - `Eq` and `Hash` are satisfied by the integer primitives, `boolean`, `char` and `str`, and `Copy`
-  by every Copy type, since primitives have no declaration to write `@implements` on.
+  by every Copy type, since primitives have no declaration to write `@implements` on. `String`
+  declares both itself (`@implements(..., Eq, Hash)`), so it can be a `HashMap` or `HashSet` key.
 - Any other trait is satisfied by a primitive, `str` or a type declared elsewhere through an
   extension block that implements it (see [Implementing a Trait for an Existing
   Type](#implementing-a-trait-for-an-existing-type)). A generic block satisfies the bound only for
