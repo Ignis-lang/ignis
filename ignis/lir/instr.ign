@@ -94,6 +94,8 @@ export namespace Lir {
     public dest: Option<Lir::TempId>;
     public callee: Analyzer::DefinitionId;
     public args: Vector<Lir::Operand>;
+    /// The call expression, which a `@trackCaller` callee reports as its caller.
+    public site: SourceSpan;
   }
 
   record InstrCast {
@@ -172,9 +174,26 @@ export namespace Lir {
     public span: SourceSpan;
   }
 
+  /// `message` is the literal text of the panic. A `@panic` whose message is
+  /// computed leaves it empty and carries the value in `operand`: a `String`
+  /// when `operandIsString`, else a `str`.
+  ///
+  /// `trackCaller` is set for a user `@panic`, which inside a `@trackCaller`
+  /// function reports the caller's location instead of its own `span`.
   record InstrPanicMessage {
     public message: String;
     public span: SourceSpan;
+    public operand: Option<Lir::Operand>;
+    public operandIsString: boolean;
+    public trackCaller: boolean;
+  }
+
+  /// `dest` is the debug text of the `ty` value `source` points at, as a `str`
+  /// over a buffer the next debug text overwrites.
+  record InstrDebugText {
+    public dest: Lir::TempId;
+    public source: Lir::Operand;
+    public ty: Analyzer::TypeId;
   }
 
   record InstrDrop {
@@ -363,6 +382,7 @@ export namespace Lir {
     MinOf(Lir::InstrTypeQuery),
     Trap(Lir::InstrTrap),
     PanicMessage(Lir::InstrPanicMessage),
+    DebugText(Lir::InstrDebugText),
     Drop(Lir::InstrDrop),
     GetFieldPtr(Lir::InstrGetFieldPtr),
     InitRecord(Lir::InstrInitRecord),

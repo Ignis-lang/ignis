@@ -158,6 +158,7 @@ export namespace LirLowering {
       Hir::HirKind::BuiltinStore(_) -> "BuiltinStore",
       Hir::HirKind::BuiltinAtomic(_) -> "BuiltinAtomic",
       Hir::HirKind::BuiltinHash(_) -> "BuiltinHash",
+      Hir::HirKind::BuiltinDebugText(_) -> "BuiltinDebugText",
       Hir::HirKind::BuiltinEq(_) -> "BuiltinEq",
       Hir::HirKind::BuiltinDropInPlace(_) -> "BuiltinDropInPlace",
       Hir::HirKind::BuiltinDropGlue(_) -> "BuiltinDropGlue",
@@ -2062,6 +2063,7 @@ export namespace LirLowering {
             dest: Option::NONE,
             callee: call.callee,
             args: args,
+            site: nodeSpan,
           }));
 
           return Lir::Operand::Const(Lir::ConstValue::Undef(nodeType));
@@ -2073,6 +2075,7 @@ export namespace LirLowering {
           dest: Option::SOME(dest),
           callee: call.callee,
           args: args,
+          site: nodeSpan,
         }));
 
         return Lir::Operand::Temp(dest);
@@ -2573,6 +2576,18 @@ export namespace LirLowering {
 
         return Lir::Operand::Const(Lir::ConstValue::Undef(nodeType));
       },
+      Hir::HirKind::BuiltinDebugText(debugNode) -> {
+        let source: Lir::Operand = LirLowering::lowerExpr(defStore, typeStore, hirStore, dropSchedules, function_, state, debugNode.value);
+        let dest: Lir::TempId = LirLowering::freshTemp(function_, nodeType, nodeSpan);
+
+        LirLowering::pushInstr(function_, state, Lir::Instr::DebugText(Lir::InstrDebugText {
+          dest: dest,
+          source: source,
+          ty: debugNode.ty,
+        }));
+
+        return Lir::Operand::Temp(dest);
+      },
       Hir::HirKind::BuiltinEq(eqNode) -> {
         let left: Lir::Operand = LirLowering::lowerExpr(defStore, typeStore, hirStore, dropSchedules, function_, state, eqNode.left);
         let right: Lir::Operand = LirLowering::lowerExpr(defStore, typeStore, hirStore, dropSchedules, function_, state, eqNode.right);
@@ -2647,19 +2662,35 @@ export namespace LirLowering {
         return Lir::Operand::Temp(dest);
       },
       Hir::HirKind::Panic(messageId) -> {
-        let mut message: String = String::create("<non-literal panic>");
+        let mut message: String = String::new();
+        let mut isLiteral: boolean = false;
+        let mut operandIsString: boolean = false;
 
         if (let Option::SOME(messageNode) = hirStore.get(messageId)) {
           if (let Hir::HirKind::Literal(literal) = &messageNode.kind) {
             if (let Hir::LiteralValue::String(text) = literal) {
               message = text.clone();
+              isLiteral = true;
             }
           }
+
+          if (let Option::SOME(Analyzer::Type::Record(_)) = typeStore.get(messageNode.typeId)) {
+            operandIsString = true;
+          }
+        }
+
+        let mut messageOperand: Option<Lir::Operand> = Option::NONE;
+
+        if (!isLiteral) {
+          messageOperand = Option::SOME(LirLowering::lowerExpr(defStore, typeStore, hirStore, dropSchedules, function_, state, messageId));
         }
 
         LirLowering::pushInstr(function_, state, Lir::Instr::PanicMessage(Lir::InstrPanicMessage {
           message: message,
           span: nodeSpan,
+          operand: messageOperand,
+          operandIsString: operandIsString,
+          trackCaller: true,
         }));
         LirLowering::terminate(function_, state, Lir::Terminator::Unreachable);
 
@@ -2881,6 +2912,7 @@ export namespace LirLowering {
             dest: Option::NONE,
             callee: methodNode.method,
             args: callArgs,
+            site: nodeSpan,
           }));
 
           return Lir::Operand::Const(Lir::ConstValue::Undef(nodeType));
@@ -2892,6 +2924,7 @@ export namespace LirLowering {
           dest: Option::SOME(dest),
           callee: methodNode.method,
           args: callArgs,
+          site: nodeSpan,
         }));
 
         return Lir::Operand::Temp(dest);
@@ -5548,6 +5581,9 @@ export namespace LirLowering {
       LirLowering::pushInstr(function_, state, Lir::Instr::PanicMessage(Lir::InstrPanicMessage {
         message: String::create("non-exhaustive match"),
         span: nodeSpan,
+        operand: Option::NONE,
+        operandIsString: false,
+        trackCaller: false,
       }));
       LirLowering::terminate(function_, state, Lir::Terminator::Unreachable);
 
@@ -5766,6 +5802,9 @@ export namespace LirLowering {
     LirLowering::pushInstr(function_, state, Lir::Instr::PanicMessage(Lir::InstrPanicMessage {
       message: String::create("non-exhaustive match"),
       span: nodeSpan,
+      operand: Option::NONE,
+      operandIsString: false,
+      trackCaller: false,
     }));
     LirLowering::terminate(function_, state, Lir::Terminator::Unreachable);
 

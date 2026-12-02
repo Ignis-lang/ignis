@@ -1,0 +1,57 @@
+// e2e: std
+// Records print as `Name { field: value, ... }`, nested records and generic
+// instances included, and a reference, given directly or held in a field, prints as the value it points at.
+import Io from "std::io";
+import String from "std::string";
+
+record Point {
+  x: i32;
+  y: i32;
+}
+
+record Segment {
+  start: Point;
+  end: Point;
+  label: String;
+}
+
+record Pair<A, B> {
+  first: A;
+  second: B;
+}
+
+record Marker {}
+
+record Holder {
+  target: &i32;
+}
+
+function show(text: String): void {
+  Io::println(text.toStr());
+}
+
+function main(): i32 {
+  let segment: Segment = Segment {
+    start: Point { x: 1, y: 2 },
+    end: Point { x: 3, y: 4 },
+    label: String::create("diagonal"),
+  };
+  let pair: Pair<i32, String> = Pair<i32, String> { first: 9, second: String::create("nine") };
+  let nested: Pair<Point, Pair<boolean, char>> = Pair<Point, Pair<boolean, char>> {
+    first: Point { x: 0, y: 0 },
+    second: Pair<boolean, char> { first: true, second: 'z' },
+  };
+  let marker: Marker = @zeroed<Marker>();
+  let number: i32 = 5;
+  let reference: &i32 = &number;
+  let holder: Holder = Holder { target: &number };
+
+  show(@debugString<Segment>(&segment));
+  show(@debugString<Pair<i32, String>>(&pair));
+  show(@debugString<Pair<Point, Pair<boolean, char>>>(&nested));
+  show(@debugString<Marker>(&marker));
+  show(@debugString<i32>(reference));
+  show(@debugString<Holder>(&holder));
+
+  return 0;
+}

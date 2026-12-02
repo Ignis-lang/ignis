@@ -1,0 +1,26 @@
+// A `@trackCaller` function that calls another one passes its own caller
+// along, so the panic names the first call outside the tracked chain. `middle`
+// is not tracked: the location is the call it makes, not the call to `middle`.
+@trackCaller
+function inner(depth: i32): i32 {
+  if (depth > 0) {
+    @panic("chain failed");
+  }
+
+  return depth;
+}
+
+@trackCaller
+function outer(depth: i32): i32 {
+  return inner(depth);
+}
+
+function middle(depth: i32): i32 {
+  return outer(depth);
+}
+
+function main(): i32 {
+  let ok: i32 = outer(0);
+
+  return middle(ok + 1);
+}

@@ -1,0 +1,49 @@
+// e2e: std
+// `@trackCaller` on `hash` and `equals`, which `HashMap` and `@eq` call
+// through compiler-generated code: they work and carry no caller.
+import Eq, Hash, HashMap from "std::collections";
+import Hasher from "std::hash";
+
+@implements(Hash, Eq)
+record Key {
+  public id: u32;
+
+  @trackCaller
+  hash(&self, hasher: &mut Hasher): void {
+    if (self.id > 1000) {
+      @panic("key out of range");
+    }
+
+    hasher.writeU32(self.id);
+  }
+
+  @trackCaller
+  equals(&self, other: &Key): boolean {
+    if (other.id > 1000) {
+      @panic("key out of range");
+    }
+
+    return self.id == other.id;
+  }
+}
+
+function main(): i32 {
+  let mut map: HashMap<Key, i32> = HashMap::new<Key, i32>();
+  let first: Key = Key { id: 1 };
+  let second: Key = Key { id: 2 };
+
+  map.insert(Key { id: 1 }, 10);
+  map.insert(Key { id: 2 }, 20);
+
+  let mut total: i32 = map.length() as i32;
+
+  if (@eq<Key>(&first, &second)) {
+    total += 100;
+  }
+
+  if (@eq<Key>(&first, &first)) {
+    total += 1;
+  }
+
+  return total;
+}

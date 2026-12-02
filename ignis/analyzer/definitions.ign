@@ -542,6 +542,9 @@ export namespace Analyzer {
     /// Raw ids of the parameters written with `@sendable`. Held aside, like
     /// `docs`, so the many parameters without it carry no field for it.
     sendableParams: HashMap<u32, boolean>;
+    /// The raw ids of the functions and methods written with `@trackCaller`.
+    /// A monomorphized instance answers through the generic it instantiates.
+    trackCallers: HashMap<u32, boolean>;
     /// Raw ids of the thunk and drop functions capture analysis synthesizes
     /// for closures. They are reached only through the closure that owns them.
     closureFunctions: HashMap<u32, boolean>;
@@ -591,6 +594,7 @@ export namespace Analyzer {
         symbolOrigins: HashMap::new<u32, Analyzer::SymbolOrigin>(),
         symbolNames: HashMap::new<u32, String>(),
         sendableParams: HashMap::new<u32, boolean>(),
+        trackCallers: HashMap::new<u32, boolean>(),
         closureFunctions: HashMap::new<u32, boolean>(),
         traitReferences: HashMap::new<u32, Vector<Option<Analyzer::DefinitionId>>>(),
         inheritedNotes: HashMap::new<u32, String>(),
@@ -865,6 +869,101 @@ export namespace Analyzer {
     public isSendable(&self, id: Analyzer::DefinitionId): boolean {
       let raw: u32 = id.raw();
       return self.sendableParams.get(&raw).isSome();
+    }
+
+    /// Record that the function or method `id` was written with `@trackCaller`.
+    public markTrackCaller(&mut self, id: Analyzer::DefinitionId): void {
+      self.trackCallers.insert(id.raw(), true);
+    }
+
+    /// Whether `id` was written with `@trackCaller`, or instantiates a generic
+    /// that was. A tracked function takes the location of its call site and a
+    /// `@panic` inside it reports that location.
+    public isTrackCaller(&self, id: Analyzer::DefinitionId): boolean {
+      let ownRaw: u32 = id.raw();
+
+      if (self.trackCallers.get(&ownRaw).isSome()) {
+        return true;
+      }
+
+      if (let Option::SOME(origin) = self.symbolOrigins.get(&ownRaw)) {
+        if (let Analyzer::SymbolOrigin::Instance(instance) = origin) {
+          let genericRaw: u32 = instance.generic.raw();
+
+          return self.trackCallers.get(&genericRaw).isSome();
+        }
+      }
+
+      return false;
+    }
+
+    /// Whether `id` is the `String` record the standard library declares in
+    /// `std::string`.
+    public isStdString(&self, id: Analyzer::DefinitionId): boolean {
+      let mut isRecord: boolean = false;
+
+      if (let Option::SOME(Analyzer::Definition::Record(_)) = self.get(id)) {
+        isRecord = true;
+      }
+
+      if (!isRecord) {
+        return false;
+      }
+
+      let Option::SOME(qualified) = self.qualifiedNameOf(id) else {
+        return false;
+      };
+
+      if (!qualified.equals("String")) {
+        return false;
+      }
+
+      // A path names a declaration within its module, so the module decides
+      // which `String` this is. Only a standard library module is displayed
+      // from its `std` segment on, so no module of the program's answers to
+      // `std::string`.
+      let Option::SOME(moduleIndex) = self.defModuleOf(id) else {
+        return false;
+      };
+
+      let Option::SOME(displayName) = self.moduleDisplayNameOf(moduleIndex) else {
+        return false;
+      };
+
+      return displayName.equals("std::string");
+    }
+
+    /// The `String` record of `std::string`, when the program includes that
+    /// module.
+    public stdStringRecord(&self): Option<Analyzer::DefinitionId> {
+      let candidates: Vector<Analyzer::DefinitionId> = self.definitionsWithPathSuffix("String");
+      let mut index: u64 = 0;
+
+      while (index < candidates.length()) {
+        if (let Option::SOME(candidate) = candidates.get(index)) {
+          if (self.isStdString(*candidate)) {
+            return Option::SOME(*candidate);
+          }
+        }
+
+        index += 1;
+      }
+
+      return Option::NONE;
+    }
+
+    /// The type of the `String` record of `std::string`, when the program
+    /// includes that module.
+    public stdStringType(&self): Option<Analyzer::TypeId> {
+      let Option::SOME(stringId) = self.stdStringRecord() else {
+        return Option::NONE;
+      };
+
+      if (let Option::SOME(Analyzer::Definition::Record(recordDef)) = self.get(stringId)) {
+        return Option::SOME(recordDef.typeId);
+      }
+
+      return Option::NONE;
     }
 
     /// Record that the function `id` is a closure thunk or drop function

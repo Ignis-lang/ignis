@@ -633,7 +633,7 @@ function codegenGuardsMethodCallsOnDroppedReceivers(): void {
   Test::assert(
     codegenContains(
       &emission.source,
-      "__ignis_drop_state) { fprintf(stderr, \"panic: use of dropped value\\n\"); exit(101); }",
+      "__ignis_drop_state) { fprintf(stderr, \"panic at %s: use of dropped value\\n\", \"codegen_tests.ign:",
     ),
   );
 }
@@ -650,7 +650,7 @@ function codegenGuardsFieldAccessThroughDroppedValues(): void {
   Test::assert(
     codegenContains(
       &emission.source,
-      ")->__ignis_drop_state) { fprintf(stderr, \"panic: use of dropped value\\n\"); exit(101); }",
+      ")->__ignis_drop_state) { fprintf(stderr, \"panic at %s: use of dropped value\\n\", \"codegen_tests.ign:",
     ),
   );
 }
@@ -663,7 +663,7 @@ function codegenLeavesNonDroppableAccessUnguarded(): void {
     "record Payload {\n  public value: i32;\n}\n\nfunction readValue(payload: &Payload): i32 {\n  return payload.value;\n}\n\nfunction main(): i32 {\n  let payload: Payload = Payload { value: 1 };\n\n  return readValue(&payload);\n}\n",
   );
 
-  Test::assert(!codegenContains(&emission.source, "panic: use of dropped value"));
+  Test::assert(!codegenContains(&emission.source, "use of dropped value"));
 }
 
 /// `@readVolatile` and `@writeVolatile` reach C through a `volatile` pointer so
@@ -1610,14 +1610,78 @@ function codegenFreestandingRuntimeHandlersAllocateEscapingEnvironments(): void 
   Test::assert(!codegenContains(&emission.source, "free("));
 }
 
-/// A hosted `@panic` keeps reporting through `fprintf` and `exit`.
+/// A hosted `@panic` keeps reporting through `fprintf` and `exit`, now led by
+/// the file, line and column of the `@panic`.
 @test
 function codegenHostedPanicWithoutRuntimeHandlerKeepsLibc(): void {
   let emission: CodegenEmission = codegenEmit(
     "function main(): i32 {\n  let value: i32 = @panic(\"boom\");\n\n  return value;\n}\n",
   );
 
-  Test::assert(codegenContains(&emission.source, "    fprintf(stderr, \"panic: %s\\n\", \"boom\");\n    exit(101);\n"));
+  Test::assert(codegenContains(&emission.source, "    fprintf(stderr, \"panic at %s: %s\\n\", \"codegen_tests.ign:2:20\", \"boom\");\n    exit(101);\n"));
+}
+
+/// A `@panic` with a computed `str` message prints that value, not a literal.
+@test
+function codegenHostedPanicPrintsAComputedStrMessage(): void {
+  let emission: CodegenEmission = codegenEmit(
+    "function reason(): str {\n  return \"computed\";\n}\n\nfunction main(): i32 {\n  @panic(reason());\n}\n",
+  );
+
+  Test::assert(codegenContains(&emission.source, "fprintf(stderr, \"panic at %s: %s\\n\", \"codegen_tests.ign:6:3\", t"));
+  Test::assert(!codegenContains(&emission.source, "\"computed\");\n    exit(101)"));
+}
+
+/// A `@trackCaller` function takes the location of its call as a hidden last
+/// parameter, reports it for its `@panic`, and a call to it names the call
+/// site; a tracked function calling another one forwards its own.
+@test
+function codegenTrackedFunctionsTakeAndForwardTheirCaller(): void {
+  let emission: CodegenEmission = codegenEmit(
+    "@trackCaller\nfunction inner(flag: boolean): i32 {\n  if (!flag) {\n    @panic(\"inner failed\");\n  }\n\n  return 1;\n}\n\n@trackCaller\nfunction outer(flag: boolean): i32 {\n  return inner(flag);\n}\n\nfunction main(): i32 {\n  return outer(true);\n}\n",
+  );
+
+  Test::assert(codegenContains(&emission.source, "(boolean t0, const char* __ignis_caller) {"));
+  Test::assert(codegenContains(&emission.source, "fprintf(stderr, \"panic at %s: %s\\n\", (__ignis_caller ? __ignis_caller : \"codegen_tests.ign:4:5\"), \"inner failed\");"));
+  Test::assert(codegenContains(&emission.source, "(t1, __ignis_caller);"));
+  Test::assert(codegenContains(&emission.source, "(true, \"codegen_tests.ign:16:10\");"));
+}
+
+/// A tracked function handed to C as a function pointer is reached through a
+/// wrapper that passes no caller, so the pointer's signature stays the
+/// declared one.
+@test
+function codegenTrackedFunctionBehindACFunctionPointerGetsAnUntrackedWrapper(): void {
+  let emission: CodegenEmission = codegenEmit(
+    "@trackCaller\nfunction demand(flag: boolean): i32 {\n  if (!flag) {\n    @panic(\"demand failed\");\n  }\n\n  return 1;\n}\n\nfunction apply(f: fn(boolean) -> i32, flag: boolean): i32 {\n  return f(flag);\n}\n\nfunction main(): i32 {\n  return apply(demand, true);\n}\n",
+  );
+
+  Test::assert(codegenContains(&emission.source, "_untracked(boolean a0) {"));
+  Test::assert(codegenContains(&emission.source, "(a0, NULL);"));
+  Test::assert(codegenContains(&emission.source, "_untracked;"));
+}
+
+/// Code the compiler generates calls a tracked function with `NULL` for the
+/// caller, such as the drop a scope end runs.
+@test
+function codegenGeneratedCallsToTrackedFunctionsPassNoCaller(): void {
+  let emission: CodegenEmission = codegenEmit(
+    "@implements(Drop)\nrecord Guard {\n  public id: i32;\n\n  @trackCaller\n  public drop(&mut self): void {\n    return;\n  }\n}\n\n@trackCaller\nfunction main(): i32 {\n  let guard: Guard = Guard { id: 1 };\n\n  return guard.id;\n}\n",
+  );
+
+  Test::assert(codegenContains(&emission.source, ", NULL);\n"));
+}
+
+/// An untracked function keeps its own signature, and its `@panic` names
+/// itself.
+@test
+function codegenUntrackedFunctionsKeepTheirSignature(): void {
+  let emission: CodegenEmission = codegenEmit(
+    "function plain(flag: boolean): i32 {\n  if (!flag) {\n    @panic(\"plain failed\");\n  }\n\n  return 1;\n}\n\nfunction main(): i32 {\n  return plain(true);\n}\n",
+  );
+
+  Test::assert(!codegenContains(&emission.source, "__ignis_caller"));
+  Test::assert(codegenContains(&emission.source, "fprintf(stderr, \"panic at %s: %s\\n\", \"codegen_tests.ign:3:5\", \"plain failed\");"));
 }
 
 /// The file a panic at `filePath` reports in a build rooted at

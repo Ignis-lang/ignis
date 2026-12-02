@@ -1232,6 +1232,34 @@ export namespace Analyzer {
     /// Whether the item's attributes carry `@deprecated`, with or without a
     /// message argument. Follows `implementsLangTrait` in matching the
     /// attribute by raw name text.
+    /// The attribute on `metadata` that makes `@trackCaller` impossible, since
+    /// something outside the generated calls reaches the function by its
+    /// declared signature: `@test`, `@externName` or a runtime handler. Empty
+    /// when there is none.
+    function trackCallerConflict(metadata: &Ast::Metadata): String {
+      if (Analyzer::Binder::hasAttribute(metadata, "test")) {
+        return String::create("test");
+      }
+
+      if (Analyzer::Binder::hasAttribute(metadata, "externName")) {
+        return String::create("externName");
+      }
+
+      if (Analyzer::Binder::hasAttribute(metadata, "panicHandler")) {
+        return String::create("panicHandler");
+      }
+
+      if (Analyzer::Binder::hasAttribute(metadata, "allocHandler")) {
+        return String::create("allocHandler");
+      }
+
+      if (Analyzer::Binder::hasAttribute(metadata, "freeHandler")) {
+        return String::create("freeHandler");
+      }
+
+      return String::new();
+    }
+
     /// Whether `metadata` carries the bare attribute `name`.
     function hasAttribute(metadata: &Ast::Metadata, name: str): boolean {
       let mut index: u64 = 0;
@@ -1461,7 +1489,7 @@ export namespace Analyzer {
         return true;
       }
 
-      return name.equals("test") || name.equals("externName") || name.equals("cold") || name.equals("deprecated") || name.equals("extension") || name.equals("directive");
+      return name.equals("test") || name.equals("externName") || name.equals("cold") || name.equals("deprecated") || name.equals("extension") || name.equals("directive") || name.equals("trackCaller");
     }
 
     /// Whether a field binding asks for thread-local storage it can have:
@@ -2526,6 +2554,10 @@ export namespace Analyzer {
       let mut patchRef: &mut Analyzer::DefinitionStore = defStore;
       patchRef.replace(defId, Analyzer::Definition::Method(updated));
 
+      if (Analyzer::Binder::hasAttribute(&fn_.metadata, "trackCaller")) {
+        patchRef.markTrackCaller(defId);
+      }
+
       let mut stateRef: &mut Analyzer::Binder::BinderState = state;
       stateRef.nodeIds.push(itemId.raw());
       stateRef.defIds.push(defId);
@@ -3168,6 +3200,26 @@ export namespace Analyzer {
 
       let mut defsRef2: &mut Analyzer::DefinitionStore = defStore;
       defsRef2.replace(defId, Analyzer::Definition::Function(newFn));
+
+      if (Analyzer::Binder::hasAttribute(&fn_.metadata, "trackCaller")) {
+        if (state.insideExtern) {
+          // An extern function is defined in C, which cannot take the location.
+          if (let Option::SOME(attributeSpan) = Analyzer::Binder::attributeSpanNamed(&fn_.metadata, "trackCaller")) {
+            let attributeName: String = String::create("trackCaller");
+            Analyzer::Binder::emitUnknownAttribute(state, &attributeName, "extern function", attributeSpan);
+          }
+        } else if (Analyzer::Binder::trackCallerConflict(&fn_.metadata).length() > 0) {
+          // Another unit, C or the runtime calls these by their declared
+          // signature, which has no room for the location.
+          if (let Option::SOME(attributeSpan) = Analyzer::Binder::attributeSpanNamed(&fn_.metadata, "trackCaller")) {
+            let attributeName: String = String::create("trackCaller");
+            let target: String = `${Analyzer::Binder::trackCallerConflict(&fn_.metadata).toStr()} function`;
+            Analyzer::Binder::emitUnknownAttribute(state, &attributeName, target.toStr(), attributeSpan);
+          }
+        } else {
+          defsRef2.markTrackCaller(defId);
+        }
+      }
 
       if (isExportedDefinition) {
         if (let Option::SOME(symbol) = &exportedSymbol) {

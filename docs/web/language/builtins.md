@@ -56,6 +56,7 @@ so they belong in FFI glue and in the low-level parts of a library, not in ordin
 | `@sliceFromParts<T>(data, len)` | Builds a `T[]` slice from a data pointer and a length |
 | `@hash<T>(value, hasher)` | Hashes `value` (passed as `&T`) with the concrete `Hash` implementation for `T`; the call itself returns nothing |
 | `@eq<T>(left, right)` | The canonical equality for a type, returning `boolean` |
+| `@debugString<T>(value)` | Formats `value` (passed as `&T`) as a `String`, with compiler-generated text and no trait bound |
 
 The volatile pair exists for memory-mapped device registers and memory shared with code
 the compiler cannot see. They take the same arguments as `@read` and `@write`, and the
@@ -115,7 +116,7 @@ Three builtins end execution, and the difference between them matters.
 
 | Builtin | Emits code | Predictable | Undefined if reached |
 | --- | --- | --- | --- |
-| `@panic("message")` | Yes — prints and exits | Yes | No |
+| `@panic(message)` | Yes — prints and exits | Yes | No |
 | `@trap()` | Yes — a trap instruction | Yes | No |
 | `@unreachable()` | No | No | **Yes** |
 
@@ -132,6 +133,36 @@ function fail(): i32 {
     @panic("fatal");
 }
 ```
+
+The message is any `str` or `String` expression, so it can be built at runtime. A panic prints
+`panic at <file>:<line>:<column>: <message>` on stderr and exits with code 101. The file is relative
+to the project root (`std/...` for the standard library, the bare file name outside both), and
+the line and column start at 1.
+
+```ignis
+function fail(code: i32): i32 {
+    @panic(`request failed with code ${code}`);
+}
+```
+
+Inside a function marked `@trackCaller` the location is the caller's instead: see
+[`@trackCaller`](attributes.md#trackcaller).
+
+## Debug text
+
+`@debugString<T>(value)` takes a `&T` and returns a `String` describing it, for any `T` and without
+a `Display` implementation. Integers and floats print as written (a whole float keeps a `.0`),
+`boolean` as `true` or `false`, `char` as `'c'`, `str` and `String` quoted, an enum as `VARIANT` or
+`VARIANT(payload, ...)`, a record as `Name { field: value, ... }`, a reference as the value it
+points at, and a raw pointer in hexadecimal.
+
+```ignis
+let result: Result<i32, ParseError> = Result::ERROR(ParseError::INVALID_CHARACTER(0));
+let text: String = @debugString<Result<i32, ParseError>>(&result);   // ERROR(INVALID_CHARACTER(0))
+```
+
+It needs `std::string` in the build and a hosted target. Functions, closures, arrays and slices
+print as their type name between angle brackets.
 
 ## Compile-time
 

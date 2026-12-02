@@ -4117,6 +4117,52 @@ export namespace Lowering {
       });
     }
 
+    if (name.equals("debugString")) {
+      let Option::SOME(valueType) = Lowering::builtinTypeArgument(defStore, typeStore, symbols, module, builtinCall) else {
+        return Lowering::errorNode(hir, typeStore, builtinCall.span);
+      };
+
+      let Option::SOME(valueId) = builtinCall.arguments.get(0) else {
+        return Lowering::errorNode(hir, typeStore, builtinCall.span);
+      };
+
+      let Option::SOME(createDef) = Analyzer::stdStringCreate(&*defStore, &*symbols, &*typeStore) else {
+        return Lowering::errorNode(hir, typeStore, builtinCall.span);
+      };
+
+      let Option::SOME(stringType) = defStore.stdStringType() else {
+        return Lowering::errorNode(hir, typeStore, builtinCall.span);
+      };
+
+      let value: Hir::HirId = Lowering::lowerExpr(defStore, typeStore, symbols, module, output, locals, hir, *valueId);
+
+      let mut textTypeRef: &mut Analyzer::TypeStore = typeStore;
+      let textType: Analyzer::TypeId = textTypeRef.intern(Analyzer::Type::STR);
+
+      let mut debugHirRef: &mut Hir::HirStore = hir;
+      let text: Hir::HirId = debugHirRef.alloc(Hir::HirNode {
+        kind: Hir::HirKind::BuiltinDebugText(Hir::HirBuiltinDebugText {
+          ty: valueType,
+          value: value,
+        }),
+        span: builtinCall.span,
+        typeId: textType,
+      });
+
+      let mut createArgs: Vector<Hir::HirId> = Vector::new<Hir::HirId>();
+      createArgs.push(text);
+
+      return debugHirRef.alloc(Hir::HirNode {
+        kind: Hir::HirKind::Call(Hir::HirCall {
+          callee: createDef,
+          typeArgs: Vector::new<Analyzer::TypeId>(),
+          args: createArgs,
+        }),
+        span: builtinCall.span,
+        typeId: stringType,
+      });
+    }
+
     if (name.equals("eq")) {
       let Option::SOME(valueType) = Lowering::builtinTypeArgument(defStore, typeStore, symbols, module, builtinCall) else {
         return Lowering::errorNode(hir, typeStore, builtinCall.span);

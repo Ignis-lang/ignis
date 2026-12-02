@@ -9132,7 +9132,11 @@ export namespace Analyzer {
       }
 
       if (name.equals("panic")) {
-        return Analyzer::Typecheck::checkBuiltinPanic(state, typeStore, module, call);
+        return Analyzer::Typecheck::checkBuiltinPanic(state, defStore, typeStore, symbols, module, resolvedBodies, call);
+      }
+
+      if (name.equals("debugString")) {
+        return Analyzer::Typecheck::checkBuiltinDebugString(state, defStore, typeStore, symbols, module, resolvedBodies, call);
       }
 
       if (name.equals("trap") || name.equals("unreachable")) {
@@ -9498,7 +9502,7 @@ export namespace Analyzer {
         return true;
       }
 
-      if (name.equals("hash") || name.equals("eq")) {
+      if (name.equals("hash") || name.equals("eq") || name.equals("debugString")) {
         return true;
       }
 
@@ -10348,11 +10352,15 @@ export namespace Analyzer {
       return Option::SOME(resultType);
     }
 
-    /// `@panic("literal")`: no type arguments, one string-literal argument, never returns.
+    /// `@panic(message)`: no type arguments, one `str` or `String` argument, never
+    /// returns. The message is any expression of either type, not only a literal.
     function checkBuiltinPanic(
       state: &mut Analyzer::Typecheck::TypecheckState,
+      defStore: &mut Analyzer::DefinitionStore,
       typeStore: &mut Analyzer::TypeStore,
+      symbols: &mut Analyzer::SymbolTable,
       module: &Ast::Module,
+      resolvedBodies: &Analyzer::ResolverBodies::ResolverBodiesOutput,
       call: &Ast::Expression::BuiltinCall,
     ): Option<Analyzer::TypeId> {
       if (call.typeArguments.length() != 0) {
@@ -10369,13 +10377,99 @@ export namespace Analyzer {
         return Option::NONE;
       };
 
-      if (!Analyzer::Typecheck::isStringLiteralExpr(module, *messageExprId)) {
-        Analyzer::Typecheck::emitUnsupported(state, call.span, "`@panic` messages that are not string literals");
-        return Option::NONE;
+      let messageType: Option<Analyzer::TypeId> = Analyzer::Typecheck::checkExpr(state, defStore, typeStore, symbols, module, resolvedBodies, *messageExprId);
+
+      if (let Option::SOME(actual) = messageType) {
+        if (!Analyzer::Typecheck::isPanicMessageType(defStore, typeStore, actual)) {
+          let found: String = String::create(typeStore.nameOfResolved(actual, &*defStore, &*symbols).toStr());
+          let constraint: String = `the message must be a 'str' or a 'String', found '${found.toStr()}'`;
+          Analyzer::Typecheck::emitBuiltinTypeConstraint(state, call.span, "panic", constraint.toStr());
+        }
       }
 
       let mut typeStoreRef: &mut Analyzer::TypeStore = typeStore;
       return Option::SOME(typeStoreRef.intern(Analyzer::Type::NEVER));
+    }
+
+    /// Whether `typeId` can be the message of a `@panic`: a `str` or the
+    /// standard library's `String`.
+    function isPanicMessageType(
+      defStore: &mut Analyzer::DefinitionStore,
+      typeStore: &mut Analyzer::TypeStore,
+      typeId: Analyzer::TypeId,
+    ): boolean {
+      let Option::SOME(typeNode) = typeStore.get(typeId) else {
+        return false;
+      };
+
+      return match (typeNode) {
+        Analyzer::Type::STR -> true,
+        Analyzer::Type::STATIC_STR -> true,
+        Analyzer::Type::Record(recordDef) -> defStore.isStdString(recordDef),
+        _ -> false,
+      };
+    }
+
+    /// `@debugString<T>(value: &T): String`: one type argument, one argument that
+    /// is a reference to it, and the `String` of `std::string` as the result.
+    function checkBuiltinDebugString(
+      state: &mut Analyzer::Typecheck::TypecheckState,
+      defStore: &mut Analyzer::DefinitionStore,
+      typeStore: &mut Analyzer::TypeStore,
+      symbols: &mut Analyzer::SymbolTable,
+      module: &Ast::Module,
+      resolvedBodies: &Analyzer::ResolverBodies::ResolverBodiesOutput,
+      call: &Ast::Expression::BuiltinCall,
+    ): Option<Analyzer::TypeId> {
+      if (call.typeArguments.length() != 1) {
+        Analyzer::Typecheck::emitGenericArityMismatch(state, call.span, call.name.toStr(), 1, call.typeArguments.length());
+        return Option::NONE;
+      }
+
+      if (call.arguments.length() != 1) {
+        Analyzer::Typecheck::emitBuiltinArgumentCountMismatch(state, call.span, call.name.toStr(), 1, call.arguments.length());
+        return Option::NONE;
+      }
+
+      let Option::SOME(typeArgId) = call.typeArguments.get(0) else {
+        return Option::NONE;
+      };
+
+      let Option::SOME(valueType) = Analyzer::Typecheck::resolveLocalAnnotation(defStore, typeStore, symbols, module, *typeArgId, Option::SOME(state.currentFunction)) else {
+        Analyzer::Typecheck::emitUnsupported(state, call.span, "the type argument of `@debugString`");
+        return Option::NONE;
+      };
+
+      let mut typeStoreRef: &mut Analyzer::TypeStore = typeStore;
+      let expectedType: Analyzer::TypeId = typeStoreRef.reference(valueType);
+
+      if (let Option::SOME(argExprId) = call.arguments.get(0)) {
+        let argType: Option<Analyzer::TypeId> = Analyzer::Typecheck::checkExprExpected(state, defStore, typeStore, symbols, module, resolvedBodies, *argExprId, Option::SOME(expectedType));
+
+        if (let Option::SOME(actual) = argType) {
+          let mut isReferenceToValue: boolean = false;
+
+          if (let Option::SOME(Analyzer::Type::Reference(referenceType)) = typeStore.get(actual)) {
+            isReferenceToValue = referenceType.referent.raw() == valueType.raw();
+          }
+
+          if (!isReferenceToValue) {
+            Analyzer::Typecheck::emitTypeMismatch(state, defStore, typeStore, symbols, call.span, expectedType, actual);
+          }
+        }
+      }
+
+      let Option::SOME(stringType) = defStore.stdStringType() else {
+        Analyzer::Typecheck::emitBuiltinTypeConstraint(state, call.span, "debugString", "the result is a 'String', and this build does not include std::string");
+        return Option::NONE;
+      };
+
+      if (Analyzer::stdStringCreate(&*defStore, &*symbols, &*typeStore).isNone()) {
+        Analyzer::Typecheck::emitBuiltinTypeConstraint(state, call.span, "debugString", "std::string declares no `String::create(str)`");
+        return Option::NONE;
+      }
+
+      return Option::SOME(stringType);
     }
 
     /// `@compileError("...")`: one string-literal argument, whose text becomes

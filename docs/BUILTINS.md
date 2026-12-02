@@ -532,13 +532,49 @@ concrete hash dispatch after monomorphization.
 
 ---
 
-### `@panic(message)`
+### `@debugString<T>(value)`
 
-Prints a message to stderr and terminates the program with exit code 101.
+Formats the value a reference points at as a `String`, with compiler-generated text and no trait bound on `T`.
 
 | | |
 |---|---|
-| **Arguments** | 1 string literal |
+| **Type arguments** | 1 type |
+| **Arguments** | 1 expression (`&T`) |
+| **Returns** | `String` (the one declared by `std::string`) |
+
+```ignis
+let point: Point = Point { x: 1, y: 2 };
+let text: String = @debugString<Point>(&point);   // Point { x: 1, y: 2 }
+```
+
+| `T` | Text |
+|---|---|
+| integers | as written, `-42` |
+| floats | the shortest digits that read back the same value, with `.0` when it is whole: `2.5`, `3.0` |
+| `boolean` | `true`, `false` |
+| `char` | `'c'`, with `\'`, `\\`, `\n`, `\r`, `\t` escaped |
+| `str`, `String` | quoted, with `\"`, `\\`, `\n`, `\r`, `\t` escaped |
+| enum | `VARIANT`, or `VARIANT(payload, ...)` with each payload formatted the same way: `ERROR(INVALID_CHARACTER(0))`, `NONE` |
+| record | `Name { field: value, ... }`, `Name {}` without fields; an instance of a generic record is named as written (`Pair`) |
+| `&T`, `&mut T` | formatted through, as the value it points at |
+| raw pointer | hexadecimal, `0x0` for null |
+| anything else (functions, closures, arrays, slices, tuples, ranges) | its type name between angle brackets |
+
+The argument must be a reference to exactly `T` (`A0045` otherwise), and the build must include
+`std::string` (`A0116` otherwise). Hosted builds only: a freestanding build reports the
+instruction as unsupported. The call lowers to `String::create` over the text, which the C
+backend writes into a per-thread buffer through one helper per type
+(`ignis/codegen/mod.ign`, `Lir::Instr::DebugText`); the QBE backend rejects it.
+
+---
+
+### `@panic(message)`
+
+Prints a message and its location to stderr and terminates the program with exit code 101.
+
+| | |
+|---|---|
+| **Arguments** | 1 expression of type `str` or `String` |
 | **Returns** | `Never` |
 
 ```ignis
@@ -552,9 +588,34 @@ function divide(a: i32, b: i32): i32 {
 
 The return type is `Never`, so the compiler knows execution does not continue past a `@panic` call.
 
-Emits `fprintf(stderr, "panic: %s\n", message); exit(101);` in the C backend.
+The message is any expression of type `str` or `String` (`A0116` for another type), not only a
+literal. Every panic prints one line:
+
+```
+panic at <file>:<line>:<column>: <message>
+```
+
+The file is named relative to the project root, `std/...` relative to the std root, or by its bare
+file name when it is outside both; the line and the column (in characters) count from 1. A panic
+takes the location of its own `@panic`, the match that does not cover its value, or the use of a
+dropped value, unless it sits in a `@trackCaller` function (see `docs/web/language/attributes.md`),
+where a `@panic` reports the location of the call to that function.
+
+Emits `fprintf(stderr, "panic at %s: %s\n", location, message); exit(101);` in the C backend.
 A freestanding build (`std = false`) calls the program's `@panicHandler`
-function with the message, file and line instead (see `docs/PROJECT.md`).
+function with the message, file and line instead (see `docs/PROJECT.md`), and ignores
+`@trackCaller`. The QBE backend prints `panic: <message>` for a literal message with no location,
+and rejects a computed one.
+
+Known limits of the debug text and the location:
+
+- `@debugString` prints floats with `%g` digits that read back the same value, so `NaN` and infinities
+  appear as `nan`, `inf` and `-inf`, and large or tiny values in exponent form (`1e+20`), with no
+  `.0` added.
+- The QBE backend has no `@debugString`, no computed `@panic` message, no `@trackCaller` and no
+  location in its panic line.
+- `@trackCaller` is refused on `@test`, `@externName` and runtime-handler functions, which are
+  reached by their declared signature.
 
 ---
 
@@ -633,7 +694,7 @@ comptime for (field of @fields<Self>()) {
 
 | Builtin | Emits code | Predictable crash | UB if reached | Use case |
 |---------|:---:|:---:|:---:|---------|
-| `@panic("msg")` | Yes (fprintf+exit) | Yes | No | Logic errors, failed assertions |
+| `@panic(message)` | Yes (fprintf+exit) | Yes | No | Logic errors, failed assertions |
 | `@trap()` | Yes (trap) | Yes | No | Low-level assertions, impossible states |
 | `@unreachable()` | No | No | **Yes** | Optimization hints with formal proof |
 
@@ -723,7 +784,8 @@ identifier as a value, and no form that puts a type where a type is expected.
 | `@dropGlue<T>()` | 1 type arg | `(*mut u8) -> void` | Yes (function pointer constant) |
 | `@eq<T>(left, right)` | 1 type arg + 2 refs | `boolean` | Yes |
 | `@hash<T>(value, hasher)` | 1 type arg + 2 exprs | `void` | Yes (hasher write method or `hash` call) |
-| `@panic("msg")` | 1 string literal | `Never` | Yes (fprintf + exit) |
+| `@debugString<T>(value)` | 1 type arg + 1 ref | `String` | Yes (per-type text helper + `String::create`) |
+| `@panic(message)` | 1 `str` or `String` | `Never` | Yes (fprintf + exit) |
 | `@trap()` | none | `Never` | Yes (`__builtin_trap`) |
 | `@unreachable()` | none | `Never` | No (`__builtin_unreachable`) |
 | `@fields<Self>()` | 1 type arg, `comptime for` iterable only | — | No (unrolled) |

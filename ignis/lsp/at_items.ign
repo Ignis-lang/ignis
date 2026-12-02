@@ -49,6 +49,7 @@ function pushBuiltins(items: &mut Vector<AtItem>): void {
   pushAtItem(itemsRef, "dropInPlace", true, "@dropInPlace<T>(ptr)", "Calls the drop glue for type `T` on the value behind `ptr`.", "Used for manual resource cleanup through raw pointers. Only valid for types that implement Drop.");
   pushAtItem(itemsRef, "dropGlue", true, "@dropGlue<T>()", "Returns the drop glue function pointer for type `T`.", "Returns `(*mut u8) -> void`. Used for passing drop functions to allocators and containers.");
   pushAtItem(itemsRef, "hash", true, "@hash<T>(value, hasher)", "Hashes `value` with the concrete `Hash` implementation for `T`.", "Used by std collections to force concrete hash dispatch after monomorphization.");
+  pushAtItem(itemsRef, "debugString", true, "@debugString<T>(&value)", "Formats `value` as a `String` with compiler-generated debug text.", "Needs no trait bound. Integers and floats as written, `true`/`false`, `char` as 'c', `str` and `String` quoted, enums as `VARIANT` or `VARIANT(payload, ...)`, records as `Name { field: value, ... }`, a reference as the value it points at, a raw pointer in hexadecimal. Hosted builds only; the result is the `String` of `std::string`.");
   pushAtItem(itemsRef, "eq", true, "@eq<T>(left, right)", "Compares two values with the concrete `Eq` implementation for `T`.", "Used by std collections to force concrete equality dispatch after monomorphization.");
   pushAtItem(itemsRef, "maxOf", true, "@maxOf<T>()", "Returns the maximum representable value of type `T`.", "Compile-time builtin for integer limits.");
   pushAtItem(itemsRef, "minOf", true, "@minOf<T>()", "Returns the minimum representable value of type `T`.", "Compile-time builtin for integer limits.");
@@ -63,7 +64,7 @@ function pushDirectives(items: &mut Vector<AtItem>): void {
   let itemsRef: &mut Vector<AtItem> = items;
   pushAtItem(itemsRef, "configFlag", false, "@configFlag(@platform(\"linux\"))", "Compile-time condition: as item attribute strips the next declaration; as expression evaluates to `boolean`.", "**Item attribute**: applied before a declaration, includes/excludes it at parse time.\n**Expression**: evaluates to a literal `true` or `false` for use in `if` conditions.\n\nPredicates: `@platform(\"linux\")`, `@arch(\"x86_64\")`, `@abi(\"gnu\")`, `@target(\"triple\")`, `@feature(\"name\")`, `@debug()`, `@release()`.\nCombinators: `&&`, `||`, `!`, parentheses.");
   pushAtItem(itemsRef, "compileError", true, "@compileError(\"message\")", "Emits a compile-time error with the given message.", "Return type is `Never`. Useful for static assertions and unsupported platform guards.");
-  pushAtItem(itemsRef, "panic", true, "@panic(\"message\")", "Terminates the program with an error message at runtime.", "Emits `fprintf(stderr, ...)` + `exit(101)`. Return type is `Never`.");
+  pushAtItem(itemsRef, "panic", true, "@panic(message)", "Terminates the program with an error message at runtime.", "The message is any `str` or `String` expression. Prints `panic at <file>:<line>:<column>: <message>` on stderr and exits with code 101; inside a `@trackCaller` function the location is the caller's. Return type is `Never`.");
   pushAtItem(itemsRef, "trap", true, "@trap()", "Emits a hardware trap instruction.", "Low-level crash with no message. Return type is `Never`. Use for impossible states.");
   pushAtItem(itemsRef, "unreachable", true, "@unreachable()", "Marks a code point as unreachable for the optimizer.", "Emits `__builtin_unreachable()`. Return type is `Never`. No safety check — undefined behavior if reached.");
   pushAtItem(itemsRef, "packed", false, "@packed", "Removes field padding from a record (tightly packed layout).", "Valid on: record.");
@@ -79,6 +80,7 @@ function pushDirectives(items: &mut Vector<AtItem>): void {
   pushAtItem(itemsRef, "allocHandler", false, "@allocHandler", "Marks the function a freestanding build allocates escaping closure environments with.", "Valid on: function, in a `std = false` build. Signature `(size: u64, align: u64): *mut u8`. Replaces `malloc`. Requires a `@freeHandler`. At most one per program.");
   pushAtItem(itemsRef, "freeHandler", false, "@freeHandler", "Marks the function a freestanding build releases escaping closure environments with.", "Valid on: function, in a `std = false` build. Signature `(pointer: *mut u8): void`. Replaces `free`. Requires an `@allocHandler`. At most one per program.");
   pushAtItem(itemsRef, "cold", false, "@cold", "Marks a function as unlikely to be called (cold path).", "Valid on: function. Hint to the optimizer for branch prediction and code layout.");
+  pushAtItem(itemsRef, "trackCaller", false, "@trackCaller", "Makes a `@panic` inside the function report where the function was called from.", "Valid on: function, method (not extern). The panic, and any call to another `@trackCaller` function inside it, takes the location of the call site in the caller. A tracked function called through a `fn` pointer carries no location, so its panic names itself. Hosted builds only.");
   pushAtItem(itemsRef, "deprecated", false, "@deprecated or @deprecated(\"message\")", "Marks a function as deprecated.", "Valid on: function. Emits a warning at call sites. Optional message for migration guidance.");
   pushAtItem(itemsRef, "extension", false, "@extension(TypeName) or @extension(TypeName, mut)", "Declares a standalone function as an extension method on a type.", "Valid on: function. Adds instance methods to types you don't own, including primitives.");
   pushAtItem(itemsRef, "inline", false, "@inline or @inline(always) or @inline(never)", "Controls inlining behavior of a function.", "Valid on: function. `@inline` suggests inlining, `always` forces it, `never` prevents it.");
@@ -152,7 +154,7 @@ export function atItemSnippet(item: &AtItem): Option<String> {
     return Option::SOME(name.concat("<${1:T}>()"));
   }
 
-  if (name.equals("bitCast") || name.equals("pointerCast") || name.equals("read") || name.equals("readVolatile") || name.equals("dropInPlace")) {
+  if (name.equals("bitCast") || name.equals("pointerCast") || name.equals("read") || name.equals("readVolatile") || name.equals("dropInPlace") || name.equals("debugString")) {
     return Option::SOME(name.concat("<${1:T}>(${2:expr})"));
   }
 

@@ -117,7 +117,7 @@ export namespace LirVerify {
 
     while (index < operands.length()) {
       if (let Option::SOME(operand) = operands.get(index)) {
-        LirVerify::checkOperand(state, function_, functionLabel, blockLabel, operand);
+        LirVerify::checkOperand(state, function_, functionLabel, blockLabel, &operand);
       }
 
       index += 1;
@@ -288,7 +288,15 @@ export namespace LirVerify {
         LirVerify::markDefined(state, node.dest);
       },
       Lir::Instr::Trap(_) -> {},
-      Lir::Instr::PanicMessage(_) -> {},
+      Lir::Instr::PanicMessage(node) -> {
+        if (let Option::SOME(operand) = &node.operand) {
+          LirVerify::checkOperand(state, function_, functionLabel, blockLabel, &operand);
+        }
+      },
+      Lir::Instr::DebugText(node) -> {
+        LirVerify::checkOperand(state, function_, functionLabel, blockLabel, &node.source);
+        LirVerify::markDefined(state, node.dest);
+      },
       Lir::Instr::Drop(node) -> {
         LirVerify::checkLocal(state, function_, functionLabel, blockLabel, node.local);
 
@@ -426,7 +434,7 @@ export namespace LirVerify {
 
     while (index < operands.length()) {
       if (let Option::SOME(operand) = operands.get(index)) {
-        LirVerify::markAddressedOperand(addressed, operand);
+        LirVerify::markAddressedOperand(addressed, &operand);
       }
 
       index += 1;
@@ -524,7 +532,14 @@ export namespace LirVerify {
       Lir::Instr::MaxOf(_) -> {},
       Lir::Instr::MinOf(_) -> {},
       Lir::Instr::Trap(_) -> {},
-      Lir::Instr::PanicMessage(_) -> {},
+      Lir::Instr::PanicMessage(node) -> {
+        if (let Option::SOME(operand) = &node.operand) {
+          LirVerify::markAddressedOperand(addressed, &operand);
+        }
+      },
+      Lir::Instr::DebugText(node) -> {
+        LirVerify::markAddressedOperand(addressed, &node.source);
+      },
       Lir::Instr::Load(_) -> {},
       Lir::Instr::Drop(_) -> {},
       Lir::Instr::GetFieldPtr(node) -> {

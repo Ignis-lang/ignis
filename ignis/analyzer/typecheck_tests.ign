@@ -8497,11 +8497,11 @@ function typecheckDivergingBuiltinSatisfiesAnyReturnType(): void {
   assertExprType(&output, builtinExpr, typeStore.intern(Analyzer::Type::NEVER));
 }
 
-/// Scenario: `@panic(message)` with a non-literal message is rejected by name, so the
-/// unsupported case is not silently typed as a diverging call.
-/// Spec: IGN-26 — builtin calls.
+/// Scenario: `@panic(message)` takes a `str` or a `String`, so a message of any other type
+/// is rejected naming the type it found.
+/// Spec: IGN-26 — builtin calls; S19(a).
 @test
-function typecheckPanicWithNonLiteralMessageProducesDiagnostic(): void {
+function typecheckPanicWithNonStringMessageProducesDiagnostic(): void {
   let mut defStore: Analyzer::DefinitionStore = Analyzer::DefinitionStore::init();
   let mut typeStore: Analyzer::TypeStore = Analyzer::TypeStore::init();
   let mut symbols: Analyzer::SymbolTable = Analyzer::SymbolTable::init();
@@ -8535,7 +8535,7 @@ function typecheckPanicWithNonLiteralMessageProducesDiagnostic(): void {
 
   let output: Analyzer::AnalyzerOutput = typecheckAnalyzeModule(&mut defStore, &mut typeStore, &mut symbols, &module);
 
-  assertSingleDiagnostic(&output, DiagnosticCode::UNSUPPORTED_CONSTRUCT, "typecheck does not support `@panic` messages that are not string literals");
+  assertSingleDiagnostic(&output, DiagnosticCode::BUILTIN_TYPE_CONSTRAINT, "@panic: the message must be a 'str' or a 'String', found 'i32'");
 }
 
 /// Scenario: `@trap(x)` takes no value arguments, and says so rather than diverging.
@@ -10251,14 +10251,12 @@ function typecheckPipeIntoMutatingMethodOnImmutableReceiverIsRejected(): void {
   assertContainsDiagnosticCode(&output, DiagnosticCode::MUTATING_METHOD_ON_IMMUTABLE);
 }
 
-/// Scenario: `1 |> R::m` naming an instance method is rejected, and the rejection comes
-/// from name resolution rather than typecheck: `resolvePathTail` reports that the method
-/// requires a receiver and resolves the path to `Unresolved`, so the pipe's callee path
-/// never sees an instance method at all. This pins that the case stays covered as the
-/// pipe walls come down — a guard in typecheck would be unreachable code.
-/// Spec: IGN-116 — pipes into a method.
+/// Scenario: `1 |> R::m` names an instance method, so the pipe passes `1` as the receiver
+/// (receiver-first call); an `i32` receiver is not a record or enum, so typecheck rejects
+/// the call target (A0159) instead of name resolution reporting the path as undeclared.
+/// Spec: IGN-116 — pipes into a method; receiver-first method calls.
 @test
-function typecheckPipeIntoInstanceMethodByPathIsRejected(): void {
+function typecheckPipeIntoInstanceMethodByPathChecksTheReceiver(): void {
   let mut defStore: Analyzer::DefinitionStore = Analyzer::DefinitionStore::init();
   let mut typeStore: Analyzer::TypeStore = Analyzer::TypeStore::init();
   let mut symbols: Analyzer::SymbolTable = Analyzer::SymbolTable::init();
@@ -10279,7 +10277,8 @@ function typecheckPipeIntoInstanceMethodByPathIsRejected(): void {
 
   let output: Analyzer::AnalyzerOutput = typecheckAnalyzeModule(&mut defStore, &mut typeStore, &mut symbols, &module);
 
-  assertContainsDiagnosticCodeInBag(&output.diagnostics, DiagnosticCode::UNDECLARED_IDENTIFIER);
+  assertContainsDiagnosticCodeInBag(&output.diagnostics, DiagnosticCode::PATTERN_TYPE_MISMATCH);
+  assertLacksDiagnosticCode(&output, DiagnosticCode::UNDECLARED_IDENTIFIER);
   assertLacksDiagnosticCode(&output, DiagnosticCode::UNSUPPORTED_CONSTRUCT);
 }
 

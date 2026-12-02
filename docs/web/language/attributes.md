@@ -18,6 +18,7 @@ Attributes are written `@name` or `@name(args)` and attach to a declaration.
 | `@threadLocal` | `static mut` field | Gives every thread its own copy of the field |
 | `@lang(try)` | Enum | Marks the enum try-capable, for the `!` operator |
 | `@cold` | Function | Marks the function unlikely to run |
+| `@trackCaller` | Function, method | A `@panic` inside reports the location of the call to the function |
 | `@inline`, `@inline(always)`, `@inline(never)` | Function | Inlining hint, force, or refusal |
 | `@externName("...")` | Function | Overrides the C symbol name |
 | `@extension(Type)`, `@extension(Type, mut)` | Function | Turns the function into a method on `Type` |
@@ -76,6 +77,46 @@ record Scheduler {
   `(*Scheduler::CURRENT).field`, reaches the pointee and is allowed.
 
 The C backend emits the global as `static _Thread_local`; the QBE backend emits `thread` data.
+
+## @trackCaller
+
+A `@panic` normally reports its own location, which for a checking helper is the helper's line. On a
+function or method, `@trackCaller` makes the panic report where the function was called from
+instead, so the message points at the code that passed the bad value.
+
+```ignis
+@trackCaller
+function expectPositive(value: i32): i32 {
+    if (value <= 0) {
+        @panic("value must be positive");
+    }
+    return value;
+}
+
+function main(): i32 {
+    return expectPositive(0);   // panic at main.ign:9:12: value must be positive
+}
+```
+
+A `@trackCaller` function that calls another one passes its own caller along, so a chain of tracked
+functions reports the first call made from outside it. Generic functions and methods of generic
+records track every instance.
+
+How it works: a tracked function takes the call's location as one hidden last parameter, a
+`const char*` that the C backend fills in at every direct call. The attribute is only accepted on a
+function or method with a body (`A0117` on a record, a field, a parameter, an `extern` function, or a
+function that is also `@test`, `@externName` or a runtime handler: those are reached by their declared
+signature).
+
+Code the compiler generates calls a tracked function with no caller, and the panic then names the
+`@panic` itself: a tracked `drop`, `hash` or `equals`, a tracked `main`, or a call through a `fn`
+pointer.
+
+A tracked function used as a closure value reports the location where it was named. Handed to
+C as a `fn` pointer it is called through a wrapper that carries no location, so its panic names
+the `@panic` itself. Freestanding builds ignore the location: their panics keep reporting through
+the `@panicHandler` with the `@panic`'s own file and line. The QBE backend ignores the attribute and
+prints no location.
 
 ## @test
 

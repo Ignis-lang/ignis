@@ -185,6 +185,14 @@ export namespace Hir {
     public hasher: Hir::HirId;
   }
 
+  /// `@debugString<T>(value)` before it is wrapped in the `String::create` call
+  /// that owns its text: the debug text of the `&T` `value` evaluates to, as a
+  /// `str` the caller must copy before the next debug text is made.
+  record HirBuiltinDebugText {
+    public ty: Analyzer::TypeId;
+    public value: Hir::HirId;
+  }
+
   record HirBuiltinEq {
     public ty: Analyzer::TypeId;
     public left: Hir::HirId;
@@ -452,6 +460,7 @@ export namespace Hir {
     BuiltinStore(Hir::HirBuiltinStore),
     BuiltinAtomic(Hir::HirBuiltinAtomic),
     BuiltinHash(Hir::HirBuiltinHash),
+    BuiltinDebugText(Hir::HirBuiltinDebugText),
     BuiltinEq(Hir::HirBuiltinEq),
     BuiltinDropInPlace(Hir::HirBuiltinDropInPlace),
     BuiltinDropGlue(Analyzer::TypeId),
@@ -736,6 +745,10 @@ export namespace Hir {
         value: Hir::offsetHirId(hashNode.value, offset),
         hasher: Hir::offsetHirId(hashNode.hasher, offset),
       }),
+      Hir::HirKind::BuiltinDebugText(debugNode) -> Hir::HirKind::BuiltinDebugText(Hir::HirBuiltinDebugText {
+        ty: debugNode.ty,
+        value: Hir::offsetHirId(debugNode.value, offset),
+      }),
       Hir::HirKind::BuiltinEq(eqNode) -> Hir::HirKind::BuiltinEq(Hir::HirBuiltinEq {
         ty: eqNode.ty,
         left: Hir::offsetHirId(eqNode.left, offset),
@@ -904,6 +917,9 @@ export namespace Hir {
       Hir::HirKind::BuiltinHash(hashNode) -> {
         children.push(hashNode.value);
         children.push(hashNode.hasher);
+      },
+      Hir::HirKind::BuiltinDebugText(debugNode) -> {
+        children.push(debugNode.value);
       },
       Hir::HirKind::BuiltinEq(eqNode) -> {
         children.push(eqNode.left);

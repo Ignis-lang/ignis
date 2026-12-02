@@ -2839,7 +2839,17 @@ export namespace CodegenQbe {
         CodegenQbe::qbeEmitMaxMin(emitter, defStore, typeStore, &node, false);
       },
       Lir::Instr::PanicMessage(node) -> {
+        // A computed message needs the runtime string layout; only literals
+        // are supported, and this target writes no panic location.
+        if (node.operand.isSome()) {
+          CodegenQbe::failFor(emitter, instruction);
+          return;
+        }
+
         CodegenQbe::qbeEmitPanic(emitter, &node.message);
+      },
+      Lir::Instr::DebugText(_) -> {
+        CodegenQbe::failFor(emitter, instruction);
       },
       Lir::Instr::Drop(node) -> {
         CodegenQbe::qbeEmitDrop(emitter, defStore, typeStore, function_, node.local);

@@ -72,6 +72,66 @@ export namespace Analyzer {
     return Option::NONE;
   }
 
+  /// The static method `String::create(str)` of `std::string`, which
+  /// `@debugString` hands its text to, when the program includes that module.
+  function stdStringCreate(
+    defStore: &Analyzer::DefinitionStore,
+    symbols: &Analyzer::SymbolTable,
+    typeStore: &Analyzer::TypeStore,
+  ): Option<Analyzer::DefinitionId> {
+    let Option::SOME(owner) = defStore.stdStringRecord() else {
+      return Option::NONE;
+    };
+
+    let methods: Vector<Analyzer::DefinitionId> = defStore.methodsOwnedBy(owner);
+    let mut index: u64 = 0;
+
+    while (index < methods.length()) {
+      let Option::SOME(methodId) = methods.get(index) else {
+        index += 1;
+        continue;
+      };
+
+      index += 1;
+
+      let Option::SOME(definition) = defStore.get(*methodId) else {
+        continue;
+      };
+
+      let Analyzer::Definition::Method(method) = definition else {
+        continue;
+      };
+
+      let Option::SOME(name) = symbols.resolve(method.name) else {
+        continue;
+      };
+
+      if (!method.isStatic || !String::create(name).equals("create") || method.params.length() != 1) {
+        continue;
+      }
+
+      let Option::SOME(parameterId) = method.params.get(0) else {
+        continue;
+      };
+
+      let Option::SOME(parameterDefinition) = defStore.get(*parameterId) else {
+        continue;
+      };
+
+      let Analyzer::Definition::Variable(parameter) = parameterDefinition else {
+        continue;
+      };
+
+      if (let Option::SOME(parameterType) = typeStore.get(parameter.declaredType)) {
+        if (let Analyzer::Type::STR = parameterType) {
+          return Option::SOME(*methodId);
+        }
+      }
+    }
+
+    return Option::NONE;
+  }
+
   @implements(Eq)
   enum Type {
     I8,

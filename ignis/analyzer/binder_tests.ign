@@ -3541,6 +3541,64 @@ function binderRejectsPackedOnFunction(): void {
   );
 }
 
+/// Scenario: `@trackCaller` on a function and on a method is a known
+/// attribute for both, so binding reports nothing.
+@test
+function binderAcceptsTrackCallerOnFunctionsAndMethods(): void {
+  let bag: DiagnosticBag = binderBindSource(
+    "@trackCaller\nfunction demand(): void {\n  return;\n}\n\nrecord Gate {\n  limit: i32;\n\n  @trackCaller\n  public check(&self): void {\n    return;\n  }\n}\n",
+  );
+
+  Test::assertEq<u64>(bag.length(), 0);
+}
+
+/// Scenario: `@trackCaller` written on a record, where there is no call to
+/// take a location from.
+@test
+function binderRejectsTrackCallerOnRecord(): void {
+  let bag: DiagnosticBag = binderBindSource(
+    "@trackCaller\nrecord Foo {\n  x: i32;\n}\n",
+  );
+
+  binderAssertDiagnostic(
+    &bag,
+    DiagnosticCode::UNKNOWN_ATTRIBUTE,
+    "unknown attribute '@trackCaller' on record",
+  );
+}
+
+/// Scenario: `@trackCaller` on an extern function, which C defines and so
+/// cannot take the location parameter.
+@test
+function binderRejectsTrackCallerOnExternFunction(): void {
+  let bag: DiagnosticBag = binderBindSource(
+    "extern __libc {\n  @trackCaller\n  function puts(message: str): i32;\n}\n",
+  );
+
+  binderAssertDiagnostic(
+    &bag,
+    DiagnosticCode::UNKNOWN_ATTRIBUTE,
+    "unknown attribute '@trackCaller' on extern function",
+  );
+}
+
+/// Scenario: `@trackCaller` on a function C or the test harness calls by its
+/// declared signature.
+@test
+function binderRejectsTrackCallerOnTestAndExportedFunctions(): void {
+  let testBag: DiagnosticBag = binderBindSource(
+    "@test\n@trackCaller\nfunction checks(): void {\n  return;\n}\n",
+  );
+
+  binderAssertDiagnostic(&testBag, DiagnosticCode::UNKNOWN_ATTRIBUTE, "unknown attribute '@trackCaller' on test function");
+
+  let exportedBag: DiagnosticBag = binderBindSource(
+    "@externName(\"ignis_tracked_export\")\n@trackCaller\nfunction exported(): i32 {\n  return 1;\n}\n",
+  );
+
+  binderAssertDiagnostic(&exportedBag, DiagnosticCode::UNKNOWN_ATTRIBUTE, "unknown attribute '@trackCaller' on externName function");
+}
+
 /// Scenario: `@externName` exporting a generic function.
 /// Spec: the export claims one C symbol, and a generic function has one body
 /// per instantiation, so no single body can own the name.

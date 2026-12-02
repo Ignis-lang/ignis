@@ -68,6 +68,9 @@ export namespace CodegenC {
     /// The headers the std manifest's `[linking.*]` sections name, which a
     /// hosted unit includes after the fixed list.
     public linkHeaders: Vector<CodegenC::LinkHeader>;
+    /// The line starts of each source a panic location was asked of, so a
+    /// location costs a search instead of a scan of the file.
+    public lineTables: Vector<CodegenC::LineTable>;
 
     public static hosted(): RuntimeHooks {
       return RuntimeHooks {
@@ -82,8 +85,15 @@ export namespace CodegenC {
         foreignDefinitions: Vector::new<u32>(),
         exportStatics: false,
         linkHeaders: Vector::new<CodegenC::LinkHeader>(),
+        lineTables: Vector::new<CodegenC::LineTable>(),
       };
     }
+  }
+
+  /// The byte offset each line of one source file starts at.
+  record LineTable {
+    public file: u32;
+    public starts: Vector<u64>;
   }
 
   /// One header a std manifest `[linking.<module>]` section names.
@@ -1244,6 +1254,7 @@ export namespace CodegenC {
     symbols: &mut Analyzer::SymbolTable,
     closures: &CodegenC::ClosureTables,
     function_: &Lir::FunctionLir,
+    takesCaller: boolean,
   ): String {
     let returnText: String = CodegenC::formatCReturnType(defStore, typeStore, symbols, closures, function_.returnType);
     let name: String = CodegenC::mangledName(defStore, symbols, function_.defId);
@@ -1286,6 +1297,15 @@ export namespace CodegenC {
 
       emittedParams += 1;
       index += 1;
+    }
+
+    if (takesCaller) {
+      if (emittedParams > 0) {
+        signature.pushStr(", ");
+      }
+
+      signature.pushStr("const char* __ignis_caller");
+      emittedParams += 1;
     }
 
     if (emittedParams == 0) {
@@ -1523,11 +1543,14 @@ export namespace CodegenC {
     access: &String,
     site: SourceSpan,
   ): void {
-    let mut report: String = String::create("fprintf(stderr, \"panic: use of dropped value\\n\"); exit(101);");
+    let mut report: String = String::new();
 
     if (hooks.freestanding) {
       let message: String = String::create("use of dropped value");
       report = CodegenC::freestandingPanic(defStore, symbols, hooks, &message, site);
+    } else {
+      let location: String = CodegenC::locationLiteral(hooks, site);
+      report = `fprintf(stderr, "panic at %s: use of dropped value\\n", ${location.toStr()}); exit(101);`;
     }
 
     let line: String = `    if (${access.toStr()}__ignis_drop_state) { ${report.toStr()} }\n`;
@@ -1561,6 +1584,21 @@ export namespace CodegenC {
     message: &String,
     site: SourceSpan,
   ): String {
+    let escapedMessage: String = CodegenC::escapeStringLiteral(message);
+    let messageText: String = `"${escapedMessage.toStr()}"`;
+
+    return CodegenC::freestandingPanicExpression(defStore, symbols, hooks, &messageText, site);
+  }
+
+  /// `freestandingPanic` for a message that is the C expression `message`
+  /// rather than a literal.
+  function freestandingPanicExpression(
+    defStore: &mut Analyzer::DefinitionStore,
+    symbols: &mut Analyzer::SymbolTable,
+    hooks: &mut CodegenC::RuntimeHooks,
+    message: &String,
+    site: SourceSpan,
+  ): String {
     if (hooks.panicHandler.isNone()) {
       let mut hooksRef: &mut CodegenC::RuntimeHooks = hooks;
       hooksRef.unhandledPanics.push(site);
@@ -1573,7 +1611,6 @@ export namespace CodegenC {
     };
 
     let handlerName: String = CodegenC::mangledName(defStore, symbols, handler);
-    let escapedMessage: String = CodegenC::escapeStringLiteral(message);
     let mut sitePath: str = "";
     let mut line: u32 = 0;
 
@@ -1585,7 +1622,161 @@ export namespace CodegenC {
     let filePath: String = CodegenC::panicFilePath(&hooks.projectRoot, &hooks.stdRoot, sitePath);
     let escapedFile: String = CodegenC::escapeStringLiteral(&filePath);
 
-    return `${handlerName.toStr()}("${escapedMessage.toStr()}", "${escapedFile.toStr()}", ${line}); __builtin_unreachable();`;
+    return `${handlerName.toStr()}(${message.toStr()}, "${escapedFile.toStr()}", ${line}); __builtin_unreachable();`;
+  }
+
+  /// The C string literal naming where `site` is, as `file:line:column`: the
+  /// file named as `panicFilePath` names it, the line and the column (in
+  /// characters) counted from 1. A site with no source reads `<unknown>`.
+  function locationLiteral(hooks: &mut CodegenC::RuntimeHooks, site: SourceSpan): String {
+    let text: String = CodegenC::locationText(hooks, site);
+    let escaped: String = CodegenC::escapeStringLiteral(&text);
+
+    return `"${escaped.toStr()}"`;
+  }
+
+  function locationText(hooks: &mut CodegenC::RuntimeHooks, site: SourceSpan): String {
+    let fileRaw: u32 = site.file.raw();
+    let mut known: boolean = false;
+    let mut tableIndex: u64 = 0;
+
+    while (tableIndex < hooks.lineTables.length()) {
+      if (let Option::SOME(table) = hooks.lineTables.get(tableIndex)) {
+        if (table.file == fileRaw) {
+          known = true;
+          break;
+        }
+      }
+
+      tableIndex += 1;
+    }
+
+    if (!known) {
+      let mut built: Option<Vector<u64>> = Option::NONE;
+
+      if (let Option::SOME(file) = CodegenC::sourceOf(&hooks.sources, site)) {
+        built = Option::SOME(CodegenC::lineStartsOf(file));
+      }
+
+      let Option::SOME(starts) = built else {
+        return String::create("<unknown>");
+      };
+
+      let mut hooksRef: &mut CodegenC::RuntimeHooks = hooks;
+      tableIndex = hooksRef.lineTables.length();
+      hooksRef.lineTables.push(CodegenC::LineTable {
+        file: fileRaw,
+        starts: starts,
+      });
+    }
+
+    let mut lineStart: u64 = 0;
+    let mut lineNumber: u32 = 1;
+
+    if (let Option::SOME(table) = hooks.lineTables.get(tableIndex)) {
+      let mut low: u64 = 0;
+      let mut high: u64 = table.starts.length();
+
+      while (high - low > 1) {
+        let middle: u64 = (low + high) / 2;
+
+        if (let Option::SOME(start) = table.starts.get(middle)) {
+          if (*start <= site.start) {
+            low = middle;
+          } else {
+            high = middle;
+          }
+        }
+      }
+
+      if (let Option::SOME(start) = table.starts.get(low)) {
+        lineStart = *start;
+      }
+
+      lineNumber = (low + 1) as u32;
+    }
+
+    let Option::SOME(file) = CodegenC::sourceOf(&hooks.sources, site) else {
+      return String::create("<unknown>");
+    };
+
+    let mut column: u32 = 1;
+    let mut offset: u64 = lineStart;
+
+    while (offset < site.start) {
+      if (let Option::SOME(byte) = file.text.byteAt(offset)) {
+        // A UTF-8 continuation byte continues the character before it.
+        if ((byte as u32 & 192) != 128) {
+          column += 1;
+        }
+      }
+
+      offset += 1;
+    }
+
+    let path: String = CodegenC::panicFilePath(&hooks.projectRoot, &hooks.stdRoot, file.path.asStr());
+
+    return `${path.toStr()}:${lineNumber}:${column}`;
+  }
+
+  /// The offset every line of `file` starts at: the first line at 0, and one
+  /// per newline after it.
+  function lineStartsOf(file: &SourceFile): Vector<u64> {
+    let mut starts: Vector<u64> = Vector::new<u64>();
+    starts.push(0);
+
+    let length: u64 = file.text.length();
+    let mut offset: u64 = 0;
+
+    while (offset < length) {
+      if (let Option::SOME(byte) = file.text.byteAt(offset)) {
+        if (byte == 10) {
+          starts.push(offset + 1);
+        }
+      }
+
+      offset += 1;
+    }
+
+    return starts;
+  }
+
+  /// Whether `defId` takes the location of its call site as a hidden last
+  /// parameter: it is written with `@trackCaller` and has a body. Every call
+  /// the emitter writes to it passes one: the call site's location, the
+  /// caller's own when it is tracked too, or `NULL` from the code the compiler
+  /// generates itself (drops, `hash` and `equals`, the entry wrapper, function
+  /// pointers), where the panic names the `@panic` itself. A freestanding unit
+  /// takes the parameter too, though its panic reports through the program's
+  /// `@panicHandler` instead.
+  function takesCaller(
+    defStore: &mut Analyzer::DefinitionStore,
+    defId: Analyzer::DefinitionId,
+  ): boolean {
+    if (CodegenC::isExternFunction(defStore, defId)) {
+      return false;
+    }
+
+    return defStore.isTrackCaller(defId);
+  }
+
+  /// The last argument of a call the compiler generates to `callee`, which
+  /// carries no caller: nothing for an untracked function, else `NULL`, led by
+  /// a comma when `hasArguments`.
+  function noCaller(
+    defStore: &mut Analyzer::DefinitionStore,
+    callee: Analyzer::DefinitionId,
+    hasArguments: boolean,
+  ): String {
+    if (!CodegenC::takesCaller(defStore, callee)) {
+      return String::new();
+    }
+
+    if (hasArguments) {
+      return String::create(", NULL");
+    }
+
+    return String::create("NULL");
   }
 
   /// The name a panic reports for the source file at `filePath`, free of the
@@ -1845,7 +2036,8 @@ export namespace CodegenC {
         block.pushStr(open.toStr());
       }
 
-      let call: String = `    ${name.toStr()}(&${expression.toStr()});\n`;
+      let extra: String = CodegenC::noCaller(defStore, methodId, true);
+      let call: String = `    ${name.toStr()}(&${expression.toStr()}${extra.toStr()});\n`;
       block.pushStr(call.toStr());
 
       if (guarded) {
@@ -2316,6 +2508,18 @@ export namespace CodegenC {
     return `ignis_fn_${typeId.raw()}`;
   }
 
+  /// The wrapper that calls the tracked function `callee` with no caller, for
+  /// the places that call it through a C function pointer.
+  function untrackedWrapperName(
+    defStore: &mut Analyzer::DefinitionStore,
+    symbols: &mut Analyzer::SymbolTable,
+    callee: Analyzer::DefinitionId,
+  ): String {
+    let calleeName: String = CodegenC::mangledName(defStore, symbols, callee);
+
+    return `${calleeName.toStr()}_untracked`;
+  }
+
   /// The closure thunk wrapper a C function pointer to a capture-free lambda
   /// points at.
   function rawThunkWrapperName(
@@ -2637,6 +2841,7 @@ export namespace CodegenC {
       Lir::Instr::MinOf(_) -> "MinOf",
       Lir::Instr::Trap(_) -> "Trap",
       Lir::Instr::PanicMessage(_) -> "PanicMessage",
+      Lir::Instr::DebugText(_) -> "DebugText",
       Lir::Instr::Drop(_) -> "Drop",
       Lir::Instr::GetFieldPtr(_) -> "GetFieldPtr",
       Lir::Instr::InitRecord(_) -> "InitRecord",
@@ -3437,6 +3642,22 @@ export namespace CodegenC {
           argIndex += 1;
         }
 
+        // A tracked callee takes where it was called from last: the location
+        // of this call, or the one this function was itself called from when
+        // it is tracked too.
+        if (CodegenC::takesCaller(defStore, node.callee)) {
+          if (emittedArgs > 0) {
+            call.pushStr(", ");
+          }
+
+          if (CodegenC::takesCaller(defStore, function_.defId)) {
+            call.pushStr("__ignis_caller");
+          } else {
+            let location: String = CodegenC::locationLiteral(hooks, node.site);
+            call.pushStr(location.toStr());
+          }
+        }
+
         call.pushStr(");\n");
 
         let mut outputRef: &mut String = output;
@@ -3445,14 +3666,71 @@ export namespace CodegenC {
       },
       Lir::Instr::PanicMessage(node) -> {
         let mut line: String = String::new();
+        // What a hosted report prints after the location, with its format, and
+        // the one C expression a freestanding handler takes as the message.
+        let mut messageFormat: str = "%s";
+        let mut messageArguments: String = String::new();
+        let mut handlerMessage: String = String::new();
 
-        if (hooks.freestanding) {
-          let report: String = CodegenC::freestandingPanic(defStore, symbols, hooks, &node.message, node.span);
-          line = `    ${report.toStr()}\n`;
+        if (let Option::SOME(operand) = &node.operand) {
+          let value: String = CodegenC::formatOperand(defStore, typeStore, symbols, closures, &operand);
+
+          if (node.operandIsString) {
+            // A `String` holds counted bytes, which the report prints by count.
+            let mut dataMember: String = String::create("field_0");
+            let mut lengthMember: String = String::create("field_1");
+
+            if (let Option::SOME(stringRecord) = defStore.stdStringRecord()) {
+              dataMember = CodegenC::recordFieldMember(defStore, symbols, stringRecord, 0);
+              lengthMember = CodegenC::recordFieldMember(defStore, symbols, stringRecord, 1);
+            }
+
+            handlerMessage = `((${value.toStr()}).${dataMember.toStr()} ? (const char*)(${value.toStr()}).${dataMember.toStr()} : "")`;
+            messageFormat = "%.*s";
+            messageArguments = `(int)(${value.toStr()}).${lengthMember.toStr()}, ${handlerMessage.toStr()}`;
+          } else {
+            handlerMessage = value.clone();
+            messageArguments = value.clone();
+          }
         } else {
           let escaped: String = CodegenC::escapeStringLiteral(&node.message);
-          line = `    fprintf(stderr, "panic: %s\\n", "${escaped.toStr()}");\n    exit(101);\n`;
+          handlerMessage = `"${escaped.toStr()}"`;
+          messageArguments = handlerMessage.clone();
         }
+
+        if (hooks.freestanding) {
+          let report: String = CodegenC::freestandingPanicExpression(defStore, symbols, hooks, &handlerMessage, node.span);
+          line = `    ${report.toStr()}\n`;
+        } else {
+          let mut location: String = CodegenC::locationLiteral(hooks, node.span);
+
+          // A caller of NULL is a call that carried none, from a C function
+          // pointer: the panic then names itself.
+          if (node.trackCaller && CodegenC::takesCaller(defStore, function_.defId)) {
+            location = `(__ignis_caller ? __ignis_caller : ${location.toStr()})`;
+          }
+
+          line = `    fprintf(stderr, "panic at %s: ${messageFormat}\\n", ${location.toStr()}, ${messageArguments.toStr()});\n    exit(101);\n`;
+        }
+
+        let mut outputRef: &mut String = output;
+        outputRef.pushStr(line.toStr());
+      },
+      Lir::Instr::DebugText(node) -> {
+        if (hooks.freestanding) {
+          // The debug text lives in a heap buffer a freestanding unit has no
+          // allocator for.
+          let mut countRef: &mut u64 = unsupported;
+          countRef += 1;
+
+          let mut skipRef: &mut String = output;
+          skipRef.pushStr("    // unsupported instruction: DebugText\n");
+          return;
+        }
+
+        let source: String = CodegenC::formatOperand(defStore, typeStore, symbols, closures, &node.source);
+        let entry: String = CodegenC::debugTextName(node.ty);
+        let line: String = `    t${node.dest.raw()} = ${entry.toStr()}((void*)${source.toStr()});\n`;
 
         let mut outputRef: &mut String = output;
         outputRef.pushStr(line.toStr());
@@ -3784,7 +4062,8 @@ export namespace CodegenC {
           },
           Lir::BuiltinEqKind::Method(methodId) -> {
             let name: String = CodegenC::mangledName(defStore, symbols, methodId);
-            line = `    t${node.dest.raw()} = ${name.toStr()}(${left.toStr()}, ${right.toStr()});\n`;
+            let extra: String = CodegenC::noCaller(defStore, methodId, true);
+            line = `    t${node.dest.raw()} = ${name.toStr()}(${left.toStr()}, ${right.toStr()}${extra.toStr()});\n`;
           },
         };
 
@@ -3820,7 +4099,8 @@ export namespace CodegenC {
             if (let Option::SOME(methodId) = CodegenC::findNamedInstanceMethod(defStore, symbols, hasherDef, writeMethod)) {
               let name: String = CodegenC::mangledName(defStore, symbols, methodId);
               let argument: String = CodegenC::builtinRefDeref(defStore, typeStore, symbols, closures, &value, node.ty);
-              let line: String = `    ${name.toStr()}(${hasher.toStr()}, ${argument.toStr()});\n`;
+              let extra: String = CodegenC::noCaller(defStore, methodId, true);
+              let line: String = `    ${name.toStr()}(${hasher.toStr()}, ${argument.toStr()}${extra.toStr()});\n`;
 
               let mut outputRef: &mut String = output;
               outputRef.pushStr(line.toStr());
@@ -3849,7 +4129,8 @@ export namespace CodegenC {
           if (isNominal) {
             if (let Option::SOME(methodId) = CodegenC::findNamedInstanceMethod(defStore, symbols, nominal, "hash")) {
               let name: String = CodegenC::mangledName(defStore, symbols, methodId);
-              let line: String = `    ${name.toStr()}(${value.toStr()}, ${hasher.toStr()});\n`;
+              let extra: String = CodegenC::noCaller(defStore, methodId, true);
+              let line: String = `    ${name.toStr()}(${value.toStr()}, ${hasher.toStr()}${extra.toStr()});\n`;
 
               let mut outputRef: &mut String = output;
               outputRef.pushStr(line.toStr());
@@ -3958,6 +4239,8 @@ export namespace CodegenC {
 
         if (node.viaThunk) {
           target = CodegenC::rawThunkWrapperName(defStore, symbols, node.callee);
+        } else if (CodegenC::takesCaller(defStore, node.callee)) {
+          target = CodegenC::untrackedWrapperName(defStore, symbols, node.callee);
         }
 
         let mut typeText: String = String::create("void*");
@@ -4692,7 +4975,7 @@ export namespace CodegenC {
     externalSymbols: &Vector<u32>,
     function_: &Lir::FunctionLir,
   ): void {
-    let signature: String = CodegenC::functionSignature(defStore, typeStore, symbols, closures, function_);
+    let signature: String = CodegenC::functionSignature(defStore, typeStore, symbols, closures, function_, CodegenC::takesCaller(defStore, function_.defId));
 
     let mut headerRef: &mut String = output;
 
@@ -6086,9 +6369,11 @@ export namespace CodegenC {
     output: &mut String,
     closures: &CodegenC::ClosureTables,
     program: &Lir::LirProgram,
+    hooks: &CodegenC::RuntimeHooks,
   ): void {
     let mut thunks: Vector<u32> = Vector::new<u32>();
     let mut rawTypes: Vector<u32> = Vector::new<u32>();
+    let mut untracked: Vector<u32> = Vector::new<u32>();
     let mut functionIndex: u64 = 0;
 
     while (functionIndex < program.functions.length()) {
@@ -6113,6 +6398,13 @@ export namespace CodegenC {
               if (node.viaThunk && !CodegenC::containsRaw(&mut thunks, node.callee.raw())) {
                 thunks.push(node.callee.raw());
               }
+
+              // A C function pointer is called with the declared parameters
+              // only, so a tracked function behind one needs a wrapper that
+              // passes it no caller.
+              if (!node.viaThunk && CodegenC::takesCaller(defStore, node.callee) && !CodegenC::containsRaw(&mut untracked, node.callee.raw())) {
+                untracked.push(node.callee.raw());
+              }
             }
 
             if (let Lir::Instr::RawToClosure(node) = instruction) {
@@ -6131,7 +6423,7 @@ export namespace CodegenC {
       functionIndex += 1;
     }
 
-    if (thunks.isEmpty() && rawTypes.isEmpty()) {
+    if (thunks.isEmpty() && rawTypes.isEmpty() && untracked.isEmpty()) {
       return;
     }
 
@@ -6198,6 +6490,68 @@ export namespace CodegenC {
       definitionRef.pushStr(definition.toStr());
 
       thunkIndex += 1;
+    }
+
+    let mut untrackedIndex: u64 = 0;
+
+    while (untrackedIndex < untracked.length()) {
+      let Option::SOME(raw) = untracked.get(untrackedIndex) else {
+        untrackedIndex += 1;
+        continue;
+      };
+
+      untrackedIndex += 1;
+
+      let callee: Analyzer::DefinitionId = Id::fromRaw<Analyzer::DefinitionTag>(*raw);
+      let mut paramTypes: Vector<Analyzer::TypeId> = Vector::new<Analyzer::TypeId>();
+      let mut returnType: Option<Analyzer::TypeId> = Option::NONE;
+
+      if (let Option::SOME(calleeFunction) = program.functions.get(callee)) {
+        returnType = Option::SOME(calleeFunction.returnType);
+
+        let mut paramIndex: u64 = 0;
+
+        while (paramIndex < calleeFunction.params.length()) {
+          if (let Option::SOME(paramId) = calleeFunction.params.get(paramIndex)) {
+            if (let Option::SOME(Analyzer::Definition::Variable(paramDef)) = defStore.get(*paramId)) {
+              paramTypes.push(paramDef.declaredType);
+            }
+          }
+
+          paramIndex += 1;
+        }
+      }
+
+      let Option::SOME(resultType) = returnType else {
+        continue;
+      };
+
+      let returnText: String = CodegenC::formatCReturnType(defStore, typeStore, symbols, closures, resultType);
+      let wrapper: String = CodegenC::untrackedWrapperName(defStore, symbols, callee);
+      let calleeName: String = CodegenC::mangledName(defStore, symbols, callee);
+      let params: CodegenC::AdapterParams = CodegenC::adapterParams(defStore, typeStore, symbols, closures, &paramTypes);
+
+      let mut declarations: String = params.declarations;
+
+      if (declarations.length() == 0) {
+        declarations = String::create("void");
+      }
+
+      let mut forwarded: String = String::new();
+
+      if (params.arguments.length() > 0) {
+        forwarded.pushStr(params.arguments.toStr());
+        forwarded.pushStr(", ");
+      }
+
+      forwarded.pushStr("NULL");
+
+      let call: String = `${calleeName.toStr()}(${forwarded.toStr()})`;
+      let statement: String = CodegenC::adapterReturn(typeStore, resultType, &call);
+      let definition: String = `static ${returnText.toStr()} ${wrapper.toStr()}(${declarations.toStr()}) {\n${statement.toStr()}}\n`;
+
+      let mut definitionRef: &mut String = output;
+      definitionRef.pushStr(definition.toStr());
     }
 
     let mut rawIndex: u64 = 0;
@@ -6451,6 +6805,545 @@ export namespace CodegenC {
     }
 
     outputRef.pushStr("\n");
+  }
+
+  function debugHelperName(typeId: Analyzer::TypeId): String {
+    return `ignis_debug_t${typeId.raw()}`;
+  }
+
+  function debugTextName(typeId: Analyzer::TypeId): String {
+    return `ignis_debug_text_t${typeId.raw()}`;
+  }
+
+  /// The name of the helper that writes the debug text of a `typeId` value,
+  /// queued to be emitted when it is not yet.
+  function requestDebugHelper(queue: &mut Vector<u32>, typeId: Analyzer::TypeId): String {
+    if (!CodegenC::containsRaw(queue, typeId.raw())) {
+      queue.push(typeId.raw());
+    }
+
+    return CodegenC::debugHelperName(typeId);
+  }
+
+  /// A C string literal of `text`, for a helper that writes it.
+  function debugTextCall(text: str): String {
+    let plain: String = String::create(text);
+    let escaped: String = CodegenC::escapeStringLiteral(&plain);
+
+    return `    ignis_debug_text("${escaped.toStr()}");\n`;
+  }
+
+  /// The statements of the helper that writes the debug text of the `typeId`
+  /// value `value` points at: integers and floats as written, `true` and
+  /// `false`, a char or string quoted, a pointer in hexadecimal, a reference as
+  /// what it points at, a record as `Name { field: value, ... }` and an enum as
+  /// `VARIANT` or `VARIANT(payload, ...)`. Any other type writes its name.
+  /// The helpers of the parts are queued on `queue`.
+  function debugHelperBody(
+    defStore: &mut Analyzer::DefinitionStore,
+    typeStore: &mut Analyzer::TypeStore,
+    symbols: &mut Analyzer::SymbolTable,
+    closures: &CodegenC::ClosureTables,
+    queue: &mut Vector<u32>,
+    typeId: Analyzer::TypeId,
+  ): String {
+    // 1 signed, 2 unsigned, 3 f32, 4 f64, 5 boolean, 6 char, 7 str, 8 pointer,
+    // 9 reference, 10 record, 11 enum, 0 anything else.
+    let mut kind: u64 = 0;
+    let mut inner: Analyzer::TypeId = typeId;
+    let mut nominal: Analyzer::DefinitionId = Id::fromRaw<Analyzer::DefinitionTag>(0);
+
+    if (let Option::SOME(typeNode) = typeStore.get(typeId)) {
+      match (typeNode) {
+        Analyzer::Type::I8 | Analyzer::Type::I16 | Analyzer::Type::I32 | Analyzer::Type::I64 -> {
+          kind = 1;
+        },
+        Analyzer::Type::U8 | Analyzer::Type::U16 | Analyzer::Type::U32 | Analyzer::Type::U64 -> {
+          kind = 2;
+        },
+        Analyzer::Type::F32 -> {
+          kind = 3;
+        },
+        Analyzer::Type::F64 -> {
+          kind = 4;
+        },
+        Analyzer::Type::BOOLEAN -> {
+          kind = 5;
+        },
+        Analyzer::Type::CHAR -> {
+          kind = 6;
+        },
+        Analyzer::Type::STR | Analyzer::Type::STATIC_STR -> {
+          kind = 7;
+        },
+        Analyzer::Type::Pointer(_) -> {
+          kind = 8;
+        },
+        Analyzer::Type::Reference(referenceType) -> {
+          kind = 9;
+          inner = referenceType.referent;
+        },
+        Analyzer::Type::Record(recordDef) -> {
+          kind = 10;
+          nominal = recordDef;
+        },
+        Analyzer::Type::Enum(enumDef) -> {
+          kind = 11;
+          nominal = enumDef;
+        },
+        _ -> {},
+      };
+    }
+
+    let mut body: String = String::new();
+
+    if (kind == 0) {
+      let typeName: String = String::create(typeStore.nameOfResolved(typeId, &*defStore, &*symbols).toStr());
+      body.pushStr("    (void)value;\n");
+      body.pushStr(CodegenC::debugTextCall(`<${typeName.toStr()}>`.toStr()).toStr());
+      return body;
+    }
+
+    let target: String = CodegenC::formatCType(defStore, typeStore, symbols, closures, typeId);
+
+    if (kind == 1) {
+      body.pushStr(`    ignis_debug_signed((i64)*(${target.toStr()}*)value);\n`.toStr());
+    } else if (kind == 2) {
+      body.pushStr(`    ignis_debug_unsigned((u64)*(${target.toStr()}*)value);\n`.toStr());
+    } else if (kind == 3) {
+      body.pushStr("    ignis_debug_float((double)*(f32*)value, 1);\n");
+    } else if (kind == 4) {
+      body.pushStr("    ignis_debug_float(*(f64*)value, 0);\n");
+    } else if (kind == 5) {
+      body.pushStr("    ignis_debug_text(*(boolean*)value ? \"true\" : \"false\");\n");
+    } else if (kind == 6) {
+      body.pushStr("    ignis_debug_char((u32)*(ignis_char_t*)value);\n");
+    } else if (kind == 7) {
+      body.pushStr("    const char* text = *(const char**)value;\n");
+      body.pushStr("    ignis_debug_quoted(text ? text : \"\", text ? strlen(text) : 0);\n");
+    } else if (kind == 8) {
+      body.pushStr("    ignis_debug_pointer(*(void**)value);\n");
+    } else if (kind == 9) {
+      let helper: String = CodegenC::requestDebugHelper(queue, inner);
+      body.pushStr("    void* referent = *(void**)value;\n");
+      body.pushStr(`    if (referent) { ${helper.toStr()}(referent); } else { ignis_debug_text("null"); }\n`.toStr());
+    } else if (kind == 10) {
+      CodegenC::debugRecordBody(defStore, typeStore, symbols, queue, &mut body, &target, nominal);
+    } else {
+      CodegenC::debugEnumBody(defStore, typeStore, symbols, queue, &mut body, &target, nominal);
+    }
+
+    return body;
+  }
+
+  /// The body of the helper for the record `recordId`. The standard library's
+  /// `String` is written as the quoted text it holds, not as its fields.
+  function debugRecordBody(
+    defStore: &mut Analyzer::DefinitionStore,
+    typeStore: &mut Analyzer::TypeStore,
+    symbols: &mut Analyzer::SymbolTable,
+    queue: &mut Vector<u32>,
+    body: &mut String,
+    target: &String,
+    recordId: Analyzer::DefinitionId,
+  ): void {
+    let mut bodyRef: &mut String = body;
+    bodyRef.pushStr(`    ${target.toStr()}* typed = (${target.toStr()}*)value;\n    (void)typed;\n`.toStr());
+
+    if (defStore.isStdString(recordId)) {
+      let dataMember: String = CodegenC::recordFieldMember(defStore, symbols, recordId, 0);
+      let lengthMember: String = CodegenC::recordFieldMember(defStore, symbols, recordId, 1);
+      bodyRef.pushStr(`    ignis_debug_quoted((const char*)typed->${dataMember.toStr()}, typed->${lengthMember.toStr()});\n`.toStr());
+      return;
+    }
+
+    let mut recordName: String = String::create("?");
+    let mut fields: Vector<Analyzer::DefinitionId> = Vector::new<Analyzer::DefinitionId>();
+
+    if (let Option::SOME(Analyzer::Definition::Record(recordDef)) = defStore.get(recordId)) {
+      fields = CodegenC::copyDefIds(&recordDef.fields);
+    }
+
+    // An instance of a generic record is named as the record was written,
+    // `Pair`, not by the mangled name its instantiation gets.
+    let mut writtenId: Analyzer::DefinitionId = recordId;
+
+    if (let Option::SOME(origin) = defStore.symbolOriginOf(recordId)) {
+      if (let Analyzer::SymbolOrigin::Instance(instance) = origin) {
+        writtenId = instance.generic;
+      }
+    }
+
+    if (let Option::SOME(Analyzer::Definition::Record(writtenDef)) = defStore.get(writtenId)) {
+      if (let Option::SOME(text) = symbols.resolve(writtenDef.name)) {
+        recordName = String::create(text);
+      }
+    }
+
+    if (fields.length() == 0) {
+      bodyRef.pushStr(CodegenC::debugTextCall(`${recordName.toStr()} {}`.toStr()).toStr());
+      return;
+    }
+
+    bodyRef.pushStr(CodegenC::debugTextCall(`${recordName.toStr()} { `.toStr()).toStr());
+
+    let mut written: u64 = 0;
+    let mut fieldIndex: u64 = 0;
+
+    while (fieldIndex < fields.length()) {
+      let Option::SOME(fieldId) = fields.get(fieldIndex) else {
+        fieldIndex += 1;
+        continue;
+      };
+
+      fieldIndex += 1;
+
+      let Option::SOME(Analyzer::Definition::Field(fieldDef)) = defStore.get(*fieldId) else {
+        continue;
+      };
+
+      let mut fieldName: String = String::create("?");
+
+      if (let Option::SOME(text) = symbols.resolve(fieldDef.name)) {
+        fieldName = String::create(text);
+      }
+
+      let fieldType: Analyzer::TypeId = fieldDef.fieldType;
+      let fieldPosition: u64 = fieldDef.index as u64;
+      let member: String = CodegenC::recordFieldMember(defStore, symbols, recordId, fieldPosition);
+      let helper: String = CodegenC::requestDebugHelper(queue, fieldType);
+
+      if (written > 0) {
+        bodyRef.pushStr(CodegenC::debugTextCall(", ").toStr());
+      }
+
+      bodyRef.pushStr(CodegenC::debugTextCall(`${fieldName.toStr()}: `.toStr()).toStr());
+      bodyRef.pushStr(`    ${helper.toStr()}(&typed->${member.toStr()});\n`.toStr());
+      written += 1;
+    }
+
+    bodyRef.pushStr(CodegenC::debugTextCall(" }").toStr());
+  }
+
+  /// The body of the helper for the enum `enumId`: a switch on the tag that
+  /// writes the variant's name and, when it carries any, its payload.
+  function debugEnumBody(
+    defStore: &mut Analyzer::DefinitionStore,
+    typeStore: &mut Analyzer::TypeStore,
+    symbols: &mut Analyzer::SymbolTable,
+    queue: &mut Vector<u32>,
+    body: &mut String,
+    target: &String,
+    enumId: Analyzer::DefinitionId,
+  ): void {
+    let mut bodyRef: &mut String = body;
+    bodyRef.pushStr(`    ${target.toStr()}* typed = (${target.toStr()}*)value;\n    (void)typed;\n    switch (typed->tag) {\n`.toStr());
+
+    let mut variants: Vector<Analyzer::DefinitionId> = Vector::new<Analyzer::DefinitionId>();
+
+    if (let Option::SOME(Analyzer::Definition::Enum(enumDef)) = defStore.get(enumId)) {
+      variants = CodegenC::copyDefIds(&enumDef.variants);
+    }
+
+    let mut variantIndex: u64 = 0;
+
+    while (variantIndex < variants.length()) {
+      let Option::SOME(variantId) = variants.get(variantIndex) else {
+        variantIndex += 1;
+        continue;
+      };
+
+      variantIndex += 1;
+
+      let Option::SOME(Analyzer::Definition::Variant(variantDef)) = defStore.get(*variantId) else {
+        continue;
+      };
+
+      let mut variantName: String = String::create("?");
+
+      if (let Option::SOME(text) = symbols.resolve(variantDef.name)) {
+        variantName = String::create(text);
+      }
+
+      let tagValue: u32 = variantDef.tagValue;
+      let mut payloadTypes: Vector<Analyzer::TypeId> = Vector::new<Analyzer::TypeId>();
+      let mut payloadIndex: u64 = 0;
+
+      // A `void` payload has no C field, as in the type definition.
+      while (payloadIndex < variantDef.payload.length()) {
+        if (let Option::SOME(payloadType) = variantDef.payload.get(payloadIndex)) {
+          if (!CodegenC::isVoidType(typeStore, *payloadType)) {
+            payloadTypes.push(*payloadType);
+          }
+        }
+
+        payloadIndex += 1;
+      }
+
+      bodyRef.pushStr(`    case ${tagValue}:\n`.toStr());
+      bodyRef.pushStr(CodegenC::debugTextCall(variantName.toStr()).toStr());
+
+      if (payloadTypes.length() > 0) {
+        bodyRef.pushStr(CodegenC::debugTextCall("(").toStr());
+
+        let mut fieldIndex: u64 = 0;
+
+        while (fieldIndex < payloadTypes.length()) {
+          if (let Option::SOME(payloadType) = payloadTypes.get(fieldIndex)) {
+            let helper: String = CodegenC::requestDebugHelper(queue, *payloadType);
+
+            if (fieldIndex > 0) {
+              bodyRef.pushStr(CodegenC::debugTextCall(", ").toStr());
+            }
+
+            bodyRef.pushStr(`    ${helper.toStr()}(&typed->payload.variant_${tagValue}.field_${fieldIndex});\n`.toStr());
+          }
+
+          fieldIndex += 1;
+        }
+
+        bodyRef.pushStr(CodegenC::debugTextCall(")").toStr());
+      }
+
+      bodyRef.pushStr("    break;\n");
+    }
+
+    bodyRef.pushStr("    default:\n");
+    bodyRef.pushStr(CodegenC::debugTextCall("<invalid>").toStr());
+    bodyRef.pushStr("    break;\n    }\n");
+  }
+
+  /// One helper per type a `DebugText` instruction names, and per type those
+  /// reach, plus the `ignis_debug_text_t<id>` entry point the instruction
+  /// calls: it resets a per-thread buffer, runs the helper and returns the
+  /// buffer. A hosted unit only: a freestanding one has no allocator for it.
+  function emitDebugTextHelpers(
+    defStore: &mut Analyzer::DefinitionStore,
+    typeStore: &mut Analyzer::TypeStore,
+    symbols: &mut Analyzer::SymbolTable,
+    output: &mut String,
+    closures: &CodegenC::ClosureTables,
+    program: &Lir::LirProgram,
+    hooks: &CodegenC::RuntimeHooks,
+  ): void {
+    if (hooks.freestanding) {
+      return;
+    }
+
+    let mut roots: Vector<u32> = Vector::new<u32>();
+    let mut functionIndex: u64 = 0;
+
+    while (functionIndex < program.functions.length()) {
+      let Option::SOME(function_) = program.functions.functionAt(functionIndex) else {
+        functionIndex += 1;
+        continue;
+      };
+
+      functionIndex += 1;
+
+      let mut blockIndex: u64 = 0;
+
+      while (blockIndex < function_.blocks.length()) {
+        if (let Option::SOME(block) = function_.blocks.get(blockIndex)) {
+          let mut instructionIndex: u64 = 0;
+
+          while (instructionIndex < block.instructions.length()) {
+            if (let Option::SOME(instruction) = block.instructions.get(instructionIndex)) {
+              if (let Lir::Instr::DebugText(node) = instruction) {
+                if (!CodegenC::containsRaw(&mut roots, node.ty.raw())) {
+                  roots.push(node.ty.raw());
+                }
+              }
+            }
+
+            instructionIndex += 1;
+          }
+        }
+
+        blockIndex += 1;
+      }
+    }
+
+    if (roots.length() == 0) {
+      return;
+    }
+
+    let mut queue: Vector<u32> = Vector::new<u32>();
+    let mut rootIndex: u64 = 0;
+
+    while (rootIndex < roots.length()) {
+      if (let Option::SOME(raw) = roots.get(rootIndex)) {
+        queue.push(*raw);
+      }
+
+      rootIndex += 1;
+    }
+
+    let mut prototypes: String = String::new();
+    let mut bodies: String = String::new();
+    let mut queueIndex: u64 = 0;
+
+    // Writing a body queues the helpers of its parts, so the queue grows as it
+    // is walked.
+    while (queueIndex < queue.length()) {
+      let Option::SOME(raw) = queue.get(queueIndex) else {
+        queueIndex += 1;
+        continue;
+      };
+
+      queueIndex += 1;
+
+      let typeId: Analyzer::TypeId = Id::fromRaw<Analyzer::TypeTag>(*raw);
+      let name: String = CodegenC::debugHelperName(typeId);
+      let statements: String = CodegenC::debugHelperBody(defStore, typeStore, symbols, closures, &mut queue, typeId);
+
+      prototypes.pushStr(`static void ${name.toStr()}(void* value);\n`.toStr());
+      bodies.pushStr(`static void ${name.toStr()}(void* value) {\n${statements.toStr()}}\n\n`.toStr());
+    }
+
+    let mut entries: String = String::new();
+    let mut entryIndex: u64 = 0;
+
+    while (entryIndex < roots.length()) {
+      if (let Option::SOME(raw) = roots.get(entryIndex)) {
+        let typeId: Analyzer::TypeId = Id::fromRaw<Analyzer::TypeTag>(*raw);
+        let helper: String = CodegenC::debugHelperName(typeId);
+        let entry: String = CodegenC::debugTextName(typeId);
+
+        entries.pushStr(`static const char* ${entry.toStr()}(void* value) {\n    ignis_debug_begin();\n    ${helper.toStr()}(value);\n    return ignis_debug_data;\n}\n\n`.toStr());
+      }
+
+      entryIndex += 1;
+    }
+
+    let mut preludeRef: &mut String = output;
+    preludeRef.pushStr("// Debug text\n");
+    preludeRef.pushStr("static _Thread_local char* ignis_debug_data;\n");
+    preludeRef.pushStr("static _Thread_local u64 ignis_debug_length;\n");
+    preludeRef.pushStr("static _Thread_local u64 ignis_debug_capacity;\n");
+    preludeRef.pushStr("\n");
+    preludeRef.pushStr("__attribute__((unused)) static void ignis_debug_put(const char* text, u64 length) {\n");
+    preludeRef.pushStr("    if (ignis_debug_length + length + 1 > ignis_debug_capacity) {\n");
+    preludeRef.pushStr("        u64 capacity = ignis_debug_capacity ? ignis_debug_capacity : 64;\n");
+    preludeRef.pushStr("        while (capacity < ignis_debug_length + length + 1) capacity *= 2;\n");
+    preludeRef.pushStr("        char* grown = (char*)realloc(ignis_debug_data, capacity);\n");
+    preludeRef.pushStr("        if (!grown) { fprintf(stderr, \"panic: out of memory\\n\"); exit(101); }\n");
+    preludeRef.pushStr("        ignis_debug_data = grown;\n");
+    preludeRef.pushStr("        ignis_debug_capacity = capacity;\n");
+    preludeRef.pushStr("    }\n");
+    preludeRef.pushStr("    if (length) memcpy(ignis_debug_data + ignis_debug_length, text, length);\n");
+    preludeRef.pushStr("    ignis_debug_length += length;\n");
+    preludeRef.pushStr("    ignis_debug_data[ignis_debug_length] = 0;\n");
+    preludeRef.pushStr("}\n");
+    preludeRef.pushStr("\n");
+    preludeRef.pushStr("__attribute__((unused)) static void ignis_debug_text(const char* text) {\n");
+    preludeRef.pushStr("    ignis_debug_put(text, strlen(text));\n");
+    preludeRef.pushStr("}\n");
+    preludeRef.pushStr("\n");
+    preludeRef.pushStr("__attribute__((unused)) static void ignis_debug_begin(void) {\n");
+    preludeRef.pushStr("    ignis_debug_length = 0;\n");
+    preludeRef.pushStr("    ignis_debug_put(\"\", 0);\n");
+    preludeRef.pushStr("}\n");
+    preludeRef.pushStr("\n");
+    preludeRef.pushStr("__attribute__((unused)) static void ignis_debug_signed(i64 value) {\n");
+    preludeRef.pushStr("    char buffer[32];\n");
+    preludeRef.pushStr("    snprintf(buffer, sizeof buffer, \"%lld\", (long long)value);\n");
+    preludeRef.pushStr("    ignis_debug_text(buffer);\n");
+    preludeRef.pushStr("}\n");
+    preludeRef.pushStr("\n");
+    preludeRef.pushStr("__attribute__((unused)) static void ignis_debug_unsigned(u64 value) {\n");
+    preludeRef.pushStr("    char buffer[32];\n");
+    preludeRef.pushStr("    snprintf(buffer, sizeof buffer, \"%llu\", (unsigned long long)value);\n");
+    preludeRef.pushStr("    ignis_debug_text(buffer);\n");
+    preludeRef.pushStr("}\n");
+    preludeRef.pushStr("\n");
+    preludeRef.pushStr("__attribute__((unused)) static void ignis_debug_float(double value, int single) {\n");
+    preludeRef.pushStr("    char buffer[64];\n");
+    preludeRef.pushStr("    int precision = single ? 6 : 15;\n");
+    preludeRef.pushStr("    int limit = single ? 9 : 17;\n");
+    preludeRef.pushStr("    for (; precision <= limit; precision++) {\n");
+    preludeRef.pushStr("        snprintf(buffer, sizeof buffer, \"%.*g\", precision, value);\n");
+    preludeRef.pushStr("        double parsed = strtod(buffer, 0);\n");
+    preludeRef.pushStr("        if (single ? ((float)parsed == (float)value) : (parsed == value)) break;\n");
+    preludeRef.pushStr("    }\n");
+    preludeRef.pushStr("    int plain = 1;\n");
+    preludeRef.pushStr("    for (const char* cursor = buffer; *cursor; cursor++) {\n");
+    preludeRef.pushStr("        if (*cursor != '-' && (*cursor < '0' || *cursor > '9')) plain = 0;\n");
+    preludeRef.pushStr("    }\n");
+    preludeRef.pushStr("    ignis_debug_text(buffer);\n");
+    preludeRef.pushStr("    if (plain) ignis_debug_text(\".0\");\n");
+    preludeRef.pushStr("}\n");
+    preludeRef.pushStr("\n");
+    preludeRef.pushStr("__attribute__((unused)) static void ignis_debug_pointer(const void* pointer) {\n");
+    preludeRef.pushStr("    char buffer[32];\n");
+    preludeRef.pushStr("    snprintf(buffer, sizeof buffer, \"0x%llx\", (unsigned long long)(size_t)pointer);\n");
+    preludeRef.pushStr("    ignis_debug_text(buffer);\n");
+    preludeRef.pushStr("}\n");
+    preludeRef.pushStr("\n");
+    preludeRef.pushStr("__attribute__((unused)) static void ignis_debug_codepoint(u32 code) {\n");
+    preludeRef.pushStr("    char bytes[4];\n");
+    preludeRef.pushStr("    u64 count = 1;\n");
+    preludeRef.pushStr("    if (code < 0x80) {\n");
+    preludeRef.pushStr("        bytes[0] = (char)code;\n");
+    preludeRef.pushStr("    } else if (code < 0x800) {\n");
+    preludeRef.pushStr("        bytes[0] = (char)(0xC0 | (code >> 6));\n");
+    preludeRef.pushStr("        bytes[1] = (char)(0x80 | (code & 0x3F));\n");
+    preludeRef.pushStr("        count = 2;\n");
+    preludeRef.pushStr("    } else if (code < 0x10000) {\n");
+    preludeRef.pushStr("        bytes[0] = (char)(0xE0 | (code >> 12));\n");
+    preludeRef.pushStr("        bytes[1] = (char)(0x80 | ((code >> 6) & 0x3F));\n");
+    preludeRef.pushStr("        bytes[2] = (char)(0x80 | (code & 0x3F));\n");
+    preludeRef.pushStr("        count = 3;\n");
+    preludeRef.pushStr("    } else {\n");
+    preludeRef.pushStr("        bytes[0] = (char)(0xF0 | (code >> 18));\n");
+    preludeRef.pushStr("        bytes[1] = (char)(0x80 | ((code >> 12) & 0x3F));\n");
+    preludeRef.pushStr("        bytes[2] = (char)(0x80 | ((code >> 6) & 0x3F));\n");
+    preludeRef.pushStr("        bytes[3] = (char)(0x80 | (code & 0x3F));\n");
+    preludeRef.pushStr("        count = 4;\n");
+    preludeRef.pushStr("    }\n");
+    preludeRef.pushStr("    ignis_debug_put(bytes, count);\n");
+    preludeRef.pushStr("}\n");
+    preludeRef.pushStr("\n");
+    preludeRef.pushStr("__attribute__((unused)) static void ignis_debug_escape(u32 code, u32 quote) {\n");
+    preludeRef.pushStr("    if (code == quote || code == '\\\\') {\n");
+    preludeRef.pushStr("        char escaped[2] = { '\\\\', (char)code };\n");
+    preludeRef.pushStr("        ignis_debug_put(escaped, 2);\n");
+    preludeRef.pushStr("    } else if (code == 0) {\n");
+    preludeRef.pushStr("        ignis_debug_text(\"\\\\0\");\n");
+    preludeRef.pushStr("    } else if (code == '\\n') {\n");
+    preludeRef.pushStr("        ignis_debug_text(\"\\\\n\");\n");
+    preludeRef.pushStr("    } else if (code == '\\r') {\n");
+    preludeRef.pushStr("        ignis_debug_text(\"\\\\r\");\n");
+    preludeRef.pushStr("    } else if (code == '\\t') {\n");
+    preludeRef.pushStr("        ignis_debug_text(\"\\\\t\");\n");
+    preludeRef.pushStr("    } else {\n");
+    preludeRef.pushStr("        ignis_debug_codepoint(code);\n");
+    preludeRef.pushStr("    }\n");
+    preludeRef.pushStr("}\n");
+    preludeRef.pushStr("\n");
+    preludeRef.pushStr("__attribute__((unused)) static void ignis_debug_char(u32 code) {\n");
+    preludeRef.pushStr("    ignis_debug_text(\"'\");\n");
+    preludeRef.pushStr("    ignis_debug_escape(code, '\\'');\n");
+    preludeRef.pushStr("    ignis_debug_text(\"'\");\n");
+    preludeRef.pushStr("}\n");
+    preludeRef.pushStr("\n");
+    preludeRef.pushStr("__attribute__((unused)) static void ignis_debug_quoted(const char* text, u64 length) {\n");
+    preludeRef.pushStr("    ignis_debug_text(\"\\\"\");\n");
+    preludeRef.pushStr("    for (u64 index = 0; index < length; index++) {\n");
+    preludeRef.pushStr("        unsigned char byte = (unsigned char)text[index];\n");
+    preludeRef.pushStr("        if (byte < 0x80) {\n");
+    preludeRef.pushStr("            ignis_debug_escape(byte, '\"');\n");
+    preludeRef.pushStr("        } else {\n");
+    preludeRef.pushStr("            ignis_debug_put(text + index, 1);\n");
+    preludeRef.pushStr("        }\n");
+    preludeRef.pushStr("    }\n");
+    preludeRef.pushStr("    ignis_debug_text(\"\\\"\");\n");
+    preludeRef.pushStr("}\n");
+    preludeRef.pushStr("\n");
+    preludeRef.pushStr(prototypes.toStr());
+    preludeRef.pushStr("\n");
+    preludeRef.pushStr(bodies.toStr());
+    preludeRef.pushStr(entries.toStr());
   }
 
   /// One `static void <name>(u8*)` helper per type a `DropGlue` instruction
@@ -6848,6 +7741,8 @@ export namespace CodegenC {
 
     CodegenC::emitDropGlueHelpers(defStore, typeStore, symbols, &mut source, closures, program);
 
+    CodegenC::emitDebugTextHelpers(defStore, typeStore, symbols, &mut source, closures, program, &*hooks);
+
     CodegenC::emitStaticGlobals(defStore, typeStore, symbols, &mut source, closures, program, hooks);
 
     if (hooks.freestanding) {
@@ -6862,7 +7757,7 @@ export namespace CodegenC {
 
     while (prototypeIndex < program.functions.length()) {
       if (let Option::SOME(function_) = program.functions.functionAt(prototypeIndex)) {
-        let signature: String = CodegenC::functionSignature(defStore, typeStore, symbols, closures, function_);
+        let signature: String = CodegenC::functionSignature(defStore, typeStore, symbols, closures, function_, CodegenC::takesCaller(defStore, function_.defId));
 
         // C treats `extern` on a declaration as a no-op, but it records which
         // side owns the definition. A declaration and its definition have to
@@ -6881,7 +7776,7 @@ export namespace CodegenC {
       prototypeIndex += 1;
     }
 
-    CodegenC::emitRawFunctionAdapters(defStore, typeStore, symbols, &mut source, closures, program);
+    CodegenC::emitRawFunctionAdapters(defStore, typeStore, symbols, &mut source, closures, program, &*hooks);
 
     source.pushStr("\n// Function definitions\n");
 
@@ -7059,10 +7954,10 @@ export namespace CodegenC {
     };
 
     let name: String = CodegenC::mangledName(defStore, symbols, entryDef);
-    let mut call: String = `${name.toStr()}()`;
+    let mut call: String = `${name.toStr()}(${CodegenC::noCaller(defStore, entryDef, false).toStr()})`;
 
     if (entry.params.length() == 2) {
-      call = `${name.toStr()}((i32)argc, (const char**)argv)`;
+      call = `${name.toStr()}((i32)argc, (const char**)argv${CodegenC::noCaller(defStore, entryDef, true).toStr()})`;
     }
 
     let allocTrace: boolean = CodegenC::allocTraceEnabled(defStore, symbols, moduleInfos);
