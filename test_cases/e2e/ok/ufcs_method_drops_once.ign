@@ -1,0 +1,36 @@
+// e2e: std
+// A `self` method called as `Type::method` moves its argument exactly like
+// `.method()`: the value is dropped once, by the callee, and a `&self` one
+// leaves the value to its owner.
+import Io from "std::io";
+
+@implements(Drop)
+record Tracked {
+  public id: i32;
+
+  drop(&mut self): void {
+    Io::println(`drop ${self.id}`);
+  }
+
+  public consume(self): i32 {
+    return self.id;
+  }
+
+  public peek(&self): i32 {
+    return self.id;
+  }
+}
+
+function main(): i32 {
+  let first: Tracked = Tracked { id: 1 };
+  let second: Tracked = Tracked { id: 2 };
+  let third: Tracked = Tracked { id: 3 };
+
+  Io::println(`peek ${Tracked::peek(first)}`);
+  Io::println(`consume ${Tracked::consume(first)}`);
+  Io::println(`consume ${second |> Tracked::consume}`);
+  Io::println(`peek ${third |> Tracked::peek}`);
+  Io::println("end");
+
+  return 0;
+}

@@ -1033,6 +1033,8 @@ export namespace Analyzer {
               call,
               call.callee,
               &ma,
+              Option::NONE,
+              Option::NONE,
             );
           }
         }
@@ -1124,6 +1126,24 @@ export namespace Analyzer {
           Analyzer::Typecheck::recordExprType(state, call.callee, calleeType);
 
           if (!methodInfo.isStatic) {
+            // `Type::method(receiver, rest...)` is `receiver.method(rest...)`.
+            if (let Option::SOME(ufcs) = Analyzer::Typecheck::ufcsCallOf(defStore, symbols, resolvedBodies, module, call)) {
+              return Analyzer::Typecheck::checkInstanceMethodCallExpr(
+                state,
+                defStore,
+                typeStore,
+                symbols,
+                module,
+                resolvedBodies,
+                callExprId,
+                &ufcs.call,
+                call.callee,
+                &ufcs.member,
+                Option::NONE,
+                Analyzer::Typecheck::methodOwnerOf(defStore, ufcs.method),
+              );
+            }
+
             let calleeName: String = Analyzer::Typecheck::calleeDisplayName(module, call.callee);
             let message: String = `Undeclared identifier '${calleeName.toStr()}'`;
             Analyzer::Typecheck::emitDiagnosticLabeled(state, call.span, DiagnosticCode::UNDECLARED_IDENTIFIER, message.toStr(), "an instance method needs a receiver");
@@ -2613,6 +2633,177 @@ export namespace Analyzer {
     /// against the method signature with `self` excluded (`firstParamIndex = 1`).
     /// The `MemberAccess` node itself records a receiver-less function type
     /// (ADR D9) — never reaches `checkMemberAccessExpr`.
+    /// The instance method a path callee names (`Vector::take`), or NONE for
+    /// any other callee.
+    ///
+    /// The resolver looks a `Type::name` path up in the static methods first and
+    /// in the instance methods only when no static of that name exists, so a
+    /// name that is both stays the static call it has always been, and only a
+    /// name with no static reading is an instance method called receiver-first.
+    function ufcsMethodOfCallee(
+      defStore: &mut Analyzer::DefinitionStore,
+      resolvedBodies: &Analyzer::ResolverBodies::ResolverBodiesOutput,
+      module: &Ast::Module,
+      calleeExprId: Ast::ExpressionId,
+    ): Option<Analyzer::DefinitionId> {
+      let Option::SOME(Ast::Expression::Node::Path(_)) = module.expressions.get(calleeExprId) else {
+        return Option::NONE;
+      };
+
+      let Option::SOME(Analyzer::ResolverBodies::ResolvedRef::Definition(methodDefId)) = Analyzer::Typecheck::lookupExprRef(resolvedBodies, calleeExprId) else {
+        return Option::NONE;
+      };
+
+      let Option::SOME(info) = Analyzer::Typecheck::lookupMethodDefInfo(defStore, methodDefId) else {
+        return Option::NONE;
+      };
+
+      if (info.isStatic) {
+        return Option::NONE;
+      }
+
+      return Option::SOME(methodDefId);
+    }
+
+    /// `Type::method(receiver, rest...)` as the `receiver.method(rest...)` it
+    /// stands for. NONE when the callee is not an instance method path or the
+    /// call has no argument to be the receiver.
+    function ufcsCallOf(
+      defStore: &mut Analyzer::DefinitionStore,
+      symbols: &mut Analyzer::SymbolTable,
+      resolvedBodies: &Analyzer::ResolverBodies::ResolverBodiesOutput,
+      module: &Ast::Module,
+      call: &Ast::Expression::Call,
+    ): Option<Analyzer::Typecheck::UfcsCall> {
+      let Option::SOME(methodDefId) = Analyzer::Typecheck::ufcsMethodOfCallee(defStore, resolvedBodies, module, call.callee) else {
+        return Option::NONE;
+      };
+
+      let Option::SOME(receiverId) = call.arguments.get(0) else {
+        return Option::NONE;
+      };
+
+      let mut rest: Vector<Ast::ExpressionId> = Vector::new<Ast::ExpressionId>();
+      let mut index: u64 = 1;
+
+      while (index < call.arguments.length()) {
+        if (let Option::SOME(argumentId) = call.arguments.get(index)) {
+          rest.push(*argumentId);
+        }
+
+        index += 1;
+      }
+
+      return Analyzer::Typecheck::ufcsCallFrom(defStore, symbols, methodDefId, call.span, call.callee, &call.typeArguments, *receiverId, rest);
+    }
+
+    /// `receiver |> Type::method(rest...)` and `receiver |> Type::method` with
+    /// no `_`, as the `receiver.method(rest...)` they stand for. NONE when the
+    /// right side is neither a call nor a bare path naming an instance method.
+    function ufcsPipeCallOf(
+      defStore: &mut Analyzer::DefinitionStore,
+      symbols: &mut Analyzer::SymbolTable,
+      resolvedBodies: &Analyzer::ResolverBodies::ResolverBodiesOutput,
+      module: &Ast::Module,
+      pipe: &Ast::Expression::Pipe,
+    ): Option<Analyzer::Typecheck::UfcsCall> {
+      let rightExprId: Ast::ExpressionId = Analyzer::Typecheck::unwrapGroupedExpr(module, pipe.right);
+
+      let Option::SOME(rightExpr) = module.expressions.get(rightExprId) else {
+        return Option::NONE;
+      };
+
+      let mut calleeId: Ast::ExpressionId = rightExprId;
+      let mut typeArguments: Vector<Ast::TypeId> = Vector::new<Ast::TypeId>();
+      let mut rest: Vector<Ast::ExpressionId> = Vector::new<Ast::ExpressionId>();
+
+      if (let Ast::Expression::Node::Call(rightCall) = rightExpr) {
+        calleeId = rightCall.callee;
+        typeArguments = Analyzer::Typecheck::copyAstTypeIdVector(&rightCall.typeArguments);
+        rest = Analyzer::Typecheck::copyExpressionIdVector(&rightCall.arguments);
+      }
+
+      let Option::SOME(methodDefId) = Analyzer::Typecheck::ufcsMethodOfCallee(defStore, resolvedBodies, module, calleeId) else {
+        return Option::NONE;
+      };
+
+      return Analyzer::Typecheck::ufcsCallFrom(defStore, symbols, methodDefId, pipe.span, calleeId, &typeArguments, pipe.left, rest);
+    }
+
+    function ufcsCallFrom(
+      defStore: &mut Analyzer::DefinitionStore,
+      symbols: &mut Analyzer::SymbolTable,
+      methodDefId: Analyzer::DefinitionId,
+      span: SourceSpan,
+      calleeId: Ast::ExpressionId,
+      typeArguments: &Vector<Ast::TypeId>,
+      receiverId: Ast::ExpressionId,
+      rest: Vector<Ast::ExpressionId>,
+    ): Option<Analyzer::Typecheck::UfcsCall> {
+      let Option::SOME(name) = Analyzer::Typecheck::methodDefName(defStore, symbols, methodDefId) else {
+        return Option::NONE;
+      };
+
+      return Option::SOME(Analyzer::Typecheck::UfcsCall {
+        call: Ast::Expression::Call {
+          span: span,
+          callee: calleeId,
+          typeArguments: Analyzer::Typecheck::copyAstTypeIdVector(typeArguments),
+          arguments: rest,
+        },
+        member: Ast::Expression::MemberAccess {
+          span: span,
+          object: receiverId,
+          operator: Ast::Expression::AccessOperator::Dot,
+          member: String::create(name),
+        },
+        method: methodDefId,
+      });
+    }
+
+    function copyAstTypeIdVector(source: &Vector<Ast::TypeId>): Vector<Ast::TypeId> {
+      let mut copy: Vector<Ast::TypeId> = Vector::new<Ast::TypeId>();
+      let mut index: u64 = 0;
+
+      while (index < source.length()) {
+        if (let Option::SOME(item) = source.get(index)) {
+          copy.push(*item);
+        }
+
+        index += 1;
+      }
+
+      return copy;
+    }
+
+    function copyExpressionIdVector(source: &Vector<Ast::ExpressionId>): Vector<Ast::ExpressionId> {
+      let mut copy: Vector<Ast::ExpressionId> = Vector::new<Ast::ExpressionId>();
+      let mut index: u64 = 0;
+
+      while (index < source.length()) {
+        if (let Option::SOME(item) = source.get(index)) {
+          copy.push(*item);
+        }
+
+        index += 1;
+      }
+
+      return copy;
+    }
+
+    /// The type that declares `methodDefId`, so a receiver of another type can
+    /// be told apart from the one `Type::method` names.
+    function methodOwnerOf(
+      defStore: &mut Analyzer::DefinitionStore,
+      methodDefId: Analyzer::DefinitionId,
+    ): Option<Analyzer::DefinitionId> {
+      let Option::SOME(Analyzer::Definition::Method(methodDef)) = defStore.get(methodDefId) else {
+        return Option::NONE;
+      };
+
+      return Option::SOME(methodDef.owner);
+    }
+
     function checkInstanceMethodCallExpr(
       state: &mut Analyzer::Typecheck::TypecheckState,
       defStore: &mut Analyzer::DefinitionStore,
@@ -2624,16 +2815,25 @@ export namespace Analyzer {
       call: &Ast::Expression::Call,
       memberExprId: Ast::ExpressionId,
       ma: &Ast::Expression::MemberAccess,
+      checkedObjectType: Option<Analyzer::TypeId>,
+      requiredOwner: Option<Analyzer::DefinitionId>,
     ): Option<Analyzer::TypeId> {
-      let objectTypeOpt: Option<Analyzer::TypeId> = Analyzer::Typecheck::checkExpr(
-        state,
-        defStore,
-        typeStore,
-        symbols,
-        module,
-        resolvedBodies,
-        ma.object,
-      );
+      // `checkedObjectType` is the receiver's type when the caller has already
+      // checked it (a piped value), so it is not checked, or reported, twice.
+      let mut objectTypeOpt: Option<Analyzer::TypeId> = checkedObjectType;
+
+      if (objectTypeOpt.isNone()) {
+        objectTypeOpt = Analyzer::Typecheck::checkExpr(
+          state,
+          defStore,
+          typeStore,
+          symbols,
+          module,
+          resolvedBodies,
+          ma.object,
+        );
+      }
+
       let Option::SOME(objectType) = objectTypeOpt else {
         return Option::NONE;
       };
@@ -2721,6 +2921,19 @@ export namespace Analyzer {
       let Option::SOME(owner) = ownerOpt else {
         return Option::NONE;
       };
+
+      // `Vector::take(value, ...)` names the method of `Vector`; a receiver of
+      // another type would otherwise be answered by that type's own method of
+      // the same name.
+      if (let Option::SOME(namedOwner) = requiredOwner) {
+        if (owner.defId.raw() != namedOwner.raw()) {
+          let namedOwnerName: String = Analyzer::Typecheck::definitionDisplayName(defStore, symbols, namedOwner);
+          let receiverName: String = typeStore.nameOfResolved(objectType, &*defStore, &*symbols);
+          let message: String = `Argument 1 type mismatch: expected '${namedOwnerName.toStr()}', got '${receiverName.toStr()}'`;
+          Analyzer::Typecheck::emitDiagnostic(state, ma.span, DiagnosticCode::INVALID_ARGUMENT_TYPE, message.toStr());
+          return Option::NONE;
+        }
+      }
 
       let memberName: str = ma.member.toStr();
 
@@ -10334,6 +10547,25 @@ export namespace Analyzer {
       // Only the arm that reports an uncallable right side reads this, but the
       // arm bodies cannot declare their own bindings.
       let rightDescription: String = Analyzer::Typecheck::describeExpressionKind(module, rightExprId);
+
+      // `value |> Type::method(args)` and `value |> Type::method` call the
+      // instance method with the value as its receiver.
+      if (let Option::SOME(ufcs) = Analyzer::Typecheck::ufcsPipeCallOf(defStore, symbols, resolvedBodies, module, pipe)) {
+        return Analyzer::Typecheck::checkInstanceMethodCallExpr(
+          state,
+          defStore,
+          typeStore,
+          symbols,
+          module,
+          resolvedBodies,
+          rightExprId,
+          &ufcs.call,
+          ufcs.call.callee,
+          &ufcs.member,
+          Option::SOME(leftType),
+          Analyzer::Typecheck::methodOwnerOf(defStore, ufcs.method),
+        );
+      }
 
       return match (rightExpr) {
         Ast::Expression::Node::Call(call) -> {

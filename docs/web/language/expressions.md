@@ -129,6 +129,30 @@ function main(): i32 {
 }
 ```
 
+An instance method can be named as `Type::method` and called like a function whose first
+argument is the receiver, directly or through the pipe. `Type::method(value, args)` and
+`value |> Type::method(args)` mean `value.method(args)`, and the receiver adapts to the method:
+`self` moves the value, `&self` borrows it, `&mut self` borrows it mutably (so the value has to
+be a mutable place). A generic type infers its type arguments from the receiver. A name that is
+both a static and an instance method stays the static one, and a method named this way is only
+callable: `let f = Vector::take;` is not supported.
+
+```ignis
+import Io from "std::io";
+
+function main(): i32 {
+    let mut values: Vector<i32> = Vector::new<i32>();
+    values |> Vector::push(1);
+    Vector::push(values, 2);
+    Vector::push(values, 3);
+
+    let count: u64 = values |> Vector::take(2) |> Vector::length;
+    Io::println(`${count}`);
+
+    return 0;
+}
+```
+
 ## Ternary
 
 ```ignis

@@ -1,0 +1,104 @@
+// e2e: std
+// An instance method named as `Type::method` is called like a function whose
+// first argument is the receiver, directly and through `|>`. The receiver
+// adapts to the method: `self` moves it, `&self` borrows it, `&mut self`
+// borrows it mutably.
+import Io from "std::io";
+
+record Counter {
+  public count: i32;
+
+  public bump(&mut self, amount: i32): void {
+    self.count += amount;
+  }
+
+  public read(&self): i32 {
+    return self.count;
+  }
+
+  public finish(self, extra: i32): i32 {
+    return self.count + extra;
+  }
+}
+
+record Wrapper<T> {
+  public inner: T;
+
+  public replace(self, value: T): Wrapper<T> {
+    return Wrapper<T> { inner: value };
+  }
+
+  public get(&self): &T {
+    return &self.inner;
+  }
+}
+
+function double(value: i32): i32 {
+  return value * 2;
+}
+
+function main(): i32 {
+  // `self`: the argument moves.
+  let mut direct: Vector<i32> = Vector::new<i32>();
+  direct.push(1);
+  direct.push(2);
+  direct.push(3);
+  let taken: Vector<i32> = Vector::take(direct, 2);
+  Io::println(`direct take: ${taken.length()}`);
+
+  let mut piped: Vector<i32> = Vector::new<i32>();
+  piped.push(1);
+  piped.push(2);
+  piped.push(3);
+  let pipedTaken: Vector<i32> = piped |> Vector::take(1);
+  Io::println(`piped take: ${pipedTaken.length()}`);
+
+  // `&self`: the argument is borrowed and stays usable.
+  let size: u64 = pipedTaken |> Vector::length;
+  let sizeAgain: u64 = Vector::length(pipedTaken);
+  Io::println(`length: ${size} ${sizeAgain} ${pipedTaken.length()}`);
+
+  // `&mut self`: the argument must be a mutable place and is borrowed mutably.
+  let mut mutable: Vector<i32> = Vector::new<i32>();
+  Vector::push(mutable, 3);
+  mutable |> Vector::push(4);
+  Io::println(`pushed: ${mutable.length()}`);
+
+  let mut counter: Counter = Counter { count: 0 };
+  Counter::bump(counter, 5);
+  counter |> Counter::bump(7);
+  Io::println(`counter: ${Counter::read(counter)} ${counter |> Counter::read}`);
+
+  // A generic record infers its type arguments from the receiver argument.
+  let wrapper: Wrapper<i32> = Wrapper<i32> { inner: 1 };
+  let replaced: Wrapper<i32> = wrapper |> Wrapper::replace(9);
+  Io::println(`wrapper: ${*Wrapper::get(replaced)}`);
+
+  // A chain mixing `.method()` and `|> Type::method`.
+  let mut chain: Vector<i32> = Vector::new<i32>();
+  chain.push(10);
+  chain.push(20);
+  chain.push(30);
+  chain.push(40);
+  let chained: u64 = chain.take(3)
+    |> Vector::take(2)
+    |> Vector::length;
+  Io::println(`chained: ${chained}`);
+
+  // `_` names where the piped value goes: here the receiver is written out.
+  let mut source: Vector<i32> = Vector::new<i32>();
+  source.push(7);
+  source.push(8);
+  source.push(9);
+  let count: u64 = 2;
+  let placed: Vector<i32> = count |> Vector::take(source, _);
+  Io::println(`placeholder: ${placed.length()}`);
+
+  // `self` consumed together with a pipe into a free function.
+  let total: i32 = counter
+    |> Counter::finish(1)
+    |> double;
+  Io::println(`total: ${total}`);
+
+  return 0;
+}

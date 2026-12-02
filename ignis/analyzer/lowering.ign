@@ -2033,6 +2033,24 @@ export namespace Lowering {
       }
     }
 
+    // `Type::method(receiver, rest...)` lowers as the `receiver.method(rest...)`
+    // the typechecker checked it as.
+    if (let Option::SOME(ufcs) = Analyzer::Typecheck::ufcsCallOf(defStore, symbols, &output.resolvedBodies, module, call)) {
+      return Lowering::lowerMethodCall(
+        defStore,
+        typeStore,
+        symbols,
+        module,
+        output,
+        locals,
+        hir,
+        exprId,
+        &ufcs.call,
+        &ufcs.member,
+        Option::NONE,
+      );
+    }
+
     let Option::SOME(writtenTypeArgs) = Lowering::resolveCallTypeArguments(
       defStore,
       typeStore,
@@ -4715,6 +4733,24 @@ export namespace Lowering {
     if (Analyzer::Typecheck::countPipePlaceholders(module, pipe.right) == 0) {
       let rightExprId: Ast::ExpressionId = Analyzer::Typecheck::unwrapGroupedExpr(module, pipe.right);
 
+      // `value |> Type::method(args)` calls the instance method with the value
+      // as its receiver, as `checkPipeImplicit` checked it.
+      if (let Option::SOME(ufcs) = Analyzer::Typecheck::ufcsPipeCallOf(defStore, symbols, &output.resolvedBodies, module, pipe)) {
+        return Lowering::lowerMethodCall(
+          defStore,
+          typeStore,
+          symbols,
+          module,
+          output,
+          locals,
+          hir,
+          rightExprId,
+          &ufcs.call,
+          &ufcs.member,
+          Option::NONE,
+        );
+      }
+
       if (let Option::SOME(rightExpr) = module.expressions.get(rightExprId)) {
         if (let Ast::Expression::Node::Call(rightCall) = rightExpr) {
           if (let Option::SOME(rightCalleeExpr) = module.expressions.get(rightCall.callee)) {
@@ -4786,6 +4822,24 @@ export namespace Lowering {
             &rightMember,
             Option::SOME(piped),
           );
+        }
+      }
+    }
+
+    // `value |> Type::method(receiver, _)` names the instance method with a
+    // receiver written out, so it lowers whole as `receiver.method(value)`
+    // through the placeholder rather than through a placement, which only
+    // knows free functions and static methods.
+    if (Analyzer::Typecheck::countPipePlaceholders(module, pipe.right) == 1) {
+      if (let Option::SOME(Ast::Expression::Node::Call(placeholderCall)) = module.expressions.get(Analyzer::Typecheck::unwrapGroupedExpr(module, pipe.right))) {
+        if (Analyzer::Typecheck::ufcsCallOf(defStore, symbols, &output.resolvedBodies, module, &placeholderCall).isSome()) {
+          let piped: Hir::HirId = Lowering::lowerExpr(defStore, typeStore, symbols, module, output, locals, hir, pipe.left);
+
+          locals.pipedValues.push(piped);
+          let lowered: Hir::HirId = Lowering::lowerExpr(defStore, typeStore, symbols, module, output, locals, hir, pipe.right);
+          let _ = locals.pipedValues.pop();
+
+          return lowered;
         }
       }
     }

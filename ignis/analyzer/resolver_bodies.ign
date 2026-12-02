@@ -248,6 +248,13 @@ export namespace Analyzer {
       /// The names of every module whose trait defaults the module holds
       /// copies of. The body of such a copy resolves through them.
       public foreignScopes: Vector<Analyzer::ResolverBodies::BodyScope>;
+
+      /// Raw ids of the path expressions written where a receiver comes first:
+      /// the callee of a call with an argument (`Vector::take(values, 2)`), and
+      /// the callee or whole right side of a pipe (`values |> Vector::take(2)`).
+      /// There `Type::method` may name an instance method, which is otherwise
+      /// undeclared because nothing would supply its receiver.
+      public receiverFirstPaths: Vector<u32>;
     }
 
     /// The names a module's bodies resolve through: the global and
@@ -2851,6 +2858,50 @@ export namespace Analyzer {
       return Option::NONE;
     }
 
+    /// Records `exprId` as a path written where a receiver comes first, when it
+    /// is a path (looking through parentheses).
+    function markReceiverFirstPath(
+      state: &mut Analyzer::ResolverBodies::ResolverBodiesState,
+      module: &Ast::Module,
+      exprId: Ast::ExpressionId,
+    ): void {
+      let mut currentId: Ast::ExpressionId = exprId;
+      let mut grouped: boolean = true;
+
+      while (grouped) {
+        grouped = false;
+
+        if (let Option::SOME(Ast::Expression::Node::Grouped(group)) = module.expressions.get(currentId)) {
+          currentId = group.expression;
+          grouped = true;
+        }
+      }
+
+      if (let Option::SOME(Ast::Expression::Node::Path(_)) = module.expressions.get(currentId)) {
+        let mut stateRef: &mut Analyzer::ResolverBodies::ResolverBodiesState = state;
+        stateRef.receiverFirstPaths.push(currentId.raw());
+      }
+    }
+
+    function isReceiverFirstPath(
+      state: &Analyzer::ResolverBodies::ResolverBodiesState,
+      exprId: Ast::ExpressionId,
+    ): boolean {
+      let mut index: u64 = 0;
+
+      while (index < state.receiverFirstPaths.length()) {
+        if (let Option::SOME(raw) = state.receiverFirstPaths.get(index)) {
+          if (*raw == exprId.raw()) {
+            return true;
+          }
+        }
+
+        index += 1;
+      }
+
+      return false;
+    }
+
     /// Map a `PathTailLookup` outcome to a `ResolvedRef` for expression position,
     /// emitting a diagnostic for every non-resolving outcome. Shared message
     /// table with the pattern-position mapper (`resolvePatternPathTailMapped`).
@@ -2864,6 +2915,7 @@ export namespace Analyzer {
       ownerName: str,
       memberName: str,
       lookup: Analyzer::ResolverBodies::PathTailLookup,
+      receiverFirst: boolean,
     ): Analyzer::ResolverBodies::ResolvedRef {
       match (lookup) {
         Analyzer::ResolverBodies::PathTailLookup::Variant(defId) -> {
@@ -2881,7 +2933,11 @@ export namespace Analyzer {
         Analyzer::ResolverBodies::PathTailLookup::NamespaceMember(defId) -> {
           return Analyzer::ResolverBodies::ResolvedRef::Definition(defId);
         },
-        Analyzer::ResolverBodies::PathTailLookup::InstanceMethod(_) -> {
+        Analyzer::ResolverBodies::PathTailLookup::InstanceMethod(instanceDefId) -> {
+          if (receiverFirst) {
+            return Analyzer::ResolverBodies::ResolvedRef::Definition(instanceDefId);
+          }
+
           let message: String = `Undeclared identifier '${ownerName}::${memberName}'`;
           Analyzer::ResolverBodies::emitUndeclaredVariable(state, span, DiagnosticCode::UNDECLARED_IDENTIFIER, message.toStr());
           return Analyzer::ResolverBodies::ResolvedRef::Unresolved(String::create("unresolved"));
@@ -3143,6 +3199,7 @@ export namespace Analyzer {
         ownerStr.toStr(),
         memberStr.toStr(),
         lookup,
+        Analyzer::ResolverBodies::isReceiverFirstPath(state, exprId),
       );
 
       Analyzer::ResolverBodies::recordExprRef(state, exprId, resolved);
@@ -3925,6 +3982,10 @@ export namespace Analyzer {
           // `resolveLocalAnnotation`, which rejects unknown and wrongly-qualified types.
         },
         Ast::Expression::Node::Call(c) -> {
+          if (c.arguments.length() > 0) {
+            Analyzer::ResolverBodies::markReceiverFirstPath(state, module, c.callee);
+          }
+
           Analyzer::ResolverBodies::walkExpr(state, defStore, symbols, module, c.callee);
           Analyzer::ResolverBodies::checkBodyTypeReachList(state, defStore, symbols, module, &c.typeArguments);
           let mut argIdx: u64 = 0;
@@ -4111,6 +4172,13 @@ export namespace Analyzer {
           Analyzer::ResolverBodies::walkExpr(state, defStore, symbols, module, c.expression);
         },
         Ast::Expression::Node::Pipe(p) -> {
+          // The piped value is the receiver of a method named on the right.
+          Analyzer::ResolverBodies::markReceiverFirstPath(state, module, p.right);
+
+          if (let Option::SOME(Ast::Expression::Node::Call(rightCall)) = module.expressions.get(p.right)) {
+            Analyzer::ResolverBodies::markReceiverFirstPath(state, module, rightCall.callee);
+          }
+
           Analyzer::ResolverBodies::walkExpr(state, defStore, symbols, module, p.left);
           Analyzer::ResolverBodies::walkExpr(state, defStore, symbols, module, p.right);
         },
@@ -4866,6 +4934,7 @@ export namespace Analyzer {
           locals: Vector::new<Analyzer::ResolverBodies::LocalId>(),
         },
         foreignScopes: foreignScopes,
+        receiverFirstPaths: Vector::new<u32>(),
       };
     }
 

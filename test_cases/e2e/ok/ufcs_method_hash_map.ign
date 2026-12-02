@@ -1,0 +1,41 @@
+// e2e: std
+// `HashMap` and `Vector` methods named as `Type::method`, as in the counting
+// pipeline: count with `getOrInsert`, move the pairs out with `intoEntries`,
+// then take the top entries.
+import Io from "std::io";
+import Entry, HashMap from "std::collections";
+
+function main(): i32 {
+  let mut numbers: Vector<i32> = Vector::new<i32>();
+  numbers.push(3);
+  numbers.push(1);
+  numbers.push(3);
+  numbers.push(3);
+  numbers.push(1);
+  numbers.push(2);
+
+  let mut counts: HashMap<i32, i32> = HashMap::new<i32, i32>();
+  for (let number of &numbers) {
+    HashMap::getOrInsert(counts, number, 0) += 1;
+  }
+
+  let mut entries: Vector<Entry<i32, i32>> = counts |> HashMap::intoEntries;
+  entries.sort((a: &Entry<i32, i32>, b: &Entry<i32, i32>): i32 -> {
+    return b.value - a.value;
+  });
+
+  let top: Vector<Entry<i32, i32>> = entries |> Vector::take(2);
+  for (let entry of &top) {
+    Io::println(`${entry.key}: ${entry.value}`);
+  }
+
+  let mut other: HashMap<i32, i32> = HashMap::new<i32, i32>();
+  {
+    let slot: &mut i32 = other |> HashMap::getOrInsert(5, 0);
+    slot += 4;
+  }
+  let pairs: Vector<Entry<i32, i32>> = HashMap::intoEntries(other);
+  Io::println(`pairs: ${Vector::length(pairs)}`);
+
+  return 0;
+}
