@@ -1,0 +1,127 @@
+import Test from "std::test";
+
+const FATAL_ERROR_MARKER: str = "fatal error: ";
+const GCC_MISSING_SUFFIX: str = ": No such file or directory";
+const CLANG_MISSING_SUFFIX: str = " file not found";
+
+/// The header a C compiler's stderr reports as missing, in gcc's
+/// `fatal error: <h>: No such file or directory` and clang's
+/// `fatal error: '<h>' file not found` spellings.
+export function missingHeaderOf(stderr: &String): Option<String> {
+  let marker: String = String::create(FATAL_ERROR_MARKER);
+  let lines: Vector<String> = stderr.lines();
+  let mut index: u64 = 0;
+
+  while (index < lines.length()) {
+    let Option::SOME(line) = lines.get(index) else {
+      break;
+    };
+
+    index += 1;
+
+    let Option::SOME(markerStart) = line.indexOf(&marker) else {
+      continue;
+    };
+
+    let detail: String = line.substringBytes(markerStart + marker.length(), line.length()).trimAsciiWhitespace();
+    let mut header: String = String::create("");
+
+    if (detail.endsWith(GCC_MISSING_SUFFIX)) {
+      header = detail.substringBytes(0, detail.length() - String::create(GCC_MISSING_SUFFIX).length());
+    } else if (detail.endsWith(CLANG_MISSING_SUFFIX)) {
+      header = detail.substringBytes(0, detail.length() - String::create(CLANG_MISSING_SUFFIX).length());
+    } else {
+      continue;
+    }
+
+    if (header.startsWith("'") && header.endsWith("'") && header.length() >= 2) {
+      header = header.substringBytes(1, header.length() - 1);
+    }
+
+    // gcc reports a source file it cannot open the same way
+    // (`cc1: fatal error: unit.c: No such file or directory`); only a header
+    // is a missing development package.
+    if (!header.endsWith(".h")) {
+      continue;
+    }
+
+    return Option::SOME(header);
+  }
+
+  return Option::NONE;
+}
+
+/// The note a missing C header adds to the compile failure: for a header a std
+/// module links against, the module and the package that provides it; for any
+/// other, the header name.
+export function nativeHeaderNote(header: &String): String {
+  if (header.equals("sqlite3.h")) {
+    return String::create(
+      "std::sqlite3 needs the SQLite development headers (sqlite3.h): install libsqlite3-dev (Debian/Ubuntu), sqlite-devel (Fedora) or pkgs.sqlite (Nix)",
+    );
+  }
+
+  return `the C header ${header.toStr()} is not installed: install the development package that provides it`;
+}
+
+@test
+function missingHeaderOfParsesTheGccForm(): void {
+  let stderr: String = String::create(
+    "build/user/src/day_1.c:75:10: fatal error: sqlite3.h: No such file or directory\n   75 | #include <sqlite3.h>\n      |          ^~~~~~~~~~~\ncompilation terminated.\n",
+  );
+  let Option::SOME(header) = missingHeaderOf(&stderr) else {
+    Test::fail();
+    return;
+  };
+
+  Test::assertEq<str>(header.toStr(), "sqlite3.h");
+}
+
+@test
+function missingHeaderOfParsesTheClangForm(): void {
+  let stderr: String = String::create("a.c:3:10: fatal error: 'foo/bar.h' file not found\n    3 | #include <foo/bar.h>\n");
+  let Option::SOME(header) = missingHeaderOf(&stderr) else {
+    Test::fail();
+    return;
+  };
+
+  Test::assertEq<str>(header.toStr(), "foo/bar.h");
+}
+
+@test
+function missingHeaderOfIgnoresUnrelatedErrors(): void {
+  let syntax: String = String::create("a.c:1:5: error: expected ';' before '}' token\n");
+  Test::assert(missingHeaderOf(&syntax).isNone());
+
+  let otherFatal: String = String::create("a.c:1:5: fatal error: too many errors emitted\n");
+  Test::assert(missingHeaderOf(&otherFatal).isNone());
+
+  let empty: String = String::create("");
+  Test::assert(missingHeaderOf(&empty).isNone());
+}
+
+@test
+function missingHeaderOfIgnoresAMissingSourceFile(): void {
+  let stderr: String = String::create("cc1: fatal error: build/user/src/day_1.c: No such file or directory\ncompilation terminated.\n");
+  Test::assert(missingHeaderOf(&stderr).isNone());
+}
+
+@test
+function nativeHeaderNoteNamesTheSqlitePackages(): void {
+  let header: String = String::create("sqlite3.h");
+
+  Test::assertEq<str>(
+    nativeHeaderNote(&header).toStr(),
+    "std::sqlite3 needs the SQLite development headers (sqlite3.h): install libsqlite3-dev (Debian/Ubuntu), sqlite-devel (Fedora) or pkgs.sqlite (Nix)",
+  );
+}
+
+@test
+function nativeHeaderNoteNamesAnUnknownHeader(): void {
+  let header: String = String::create("zstd.h");
+
+  Test::assertEq<str>(
+    nativeHeaderNote(&header).toStr(),
+    "the C header zstd.h is not installed: install the development package that provides it",
+  );
+}

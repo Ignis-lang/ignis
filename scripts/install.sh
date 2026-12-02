@@ -34,6 +34,11 @@ DRY_RUN=false
 PREFIX="$DEFAULT_PREFIX"
 VERSION="latest"
 BUILD_FROM_SOURCE=false
+MODIFY_PATH=true
+PROFILE_UPDATED=""
+PROFILE_STATE=""
+PROFILE_START_MARK="# >>> ignis >>>"
+PROFILE_END_MARK="# <<< ignis <<<"
 
 info() { echo -e "${GREEN}[INFO]${NC} $1" >&2; }
 warn() { echo -e "${YELLOW}[WARN]${NC} $1" >&2; }
@@ -51,8 +56,19 @@ OPTIONS:
   --version VERSION   Install a specific version tag (example: v0.3.0)
   --build             Build from source (the committed C seed, then the compiler
                       sources) instead of downloading a release artifact
+  --no-modify-path    Do not edit the shell profile; print the lines to add instead
   --dry-run           Show what would be done without changing files
   --help              Show this help message
+
+ENVIRONMENT:
+  IGNIS_INSTALL_PACKAGE_DIR  Install from this extracted package directory
+                             (holding 'ignis' and 'std/') instead of downloading
+  IGNIS_PROFILE_FILE         Shell profile file to edit (default: ~/.bashrc, the zsh
+                             .zshrc, ~/.config/fish/conf.d/ignis.fish or ~/.profile,
+                             chosen from \$SHELL)
+
+By default the installer appends one marked block to your shell profile that
+exports IGNIS_STD_PATH and puts PREFIX/bin on PATH; re-running replaces it.
 
 EXAMPLES:
   # Install latest release to /usr/local
@@ -79,6 +95,10 @@ while [[ $# -gt 0 ]]; do
       ;;
     --build)
       BUILD_FROM_SOURCE=true
+      shift
+      ;;
+    --no-modify-path)
+      MODIFY_PATH=false
       shift
       ;;
     --dry-run)
@@ -376,9 +396,11 @@ install_files() {
 
   if [[ "$DRY_RUN" == "true" ]]; then
     step "Installing to $PREFIX"
-    echo "[DRY-RUN] cp $source_dir/ignis $PREFIX/lib/ignis/ignis-bin"
+    echo "[DRY-RUN] install -m 755 $source_dir/ignis $PREFIX/bin/ignis"
     echo "[DRY-RUN] cp -r $source_dir/std $PREFIX/share/ignis/std"
-    echo "[DRY-RUN] write wrapper to $PREFIX/bin/ignis"
+    if [[ -f "$PREFIX/lib/ignis/ignis-bin" ]]; then
+      echo "[DRY-RUN] rm -f $PREFIX/lib/ignis/ignis-bin (wrapper-era layout)"
+    fi
     return 0
   fi
 
@@ -395,26 +417,179 @@ install_files() {
   step "Installing to $PREFIX"
 
   mkdir_safe "$PREFIX/bin"
-  mkdir_safe "$PREFIX/lib/ignis"
   mkdir_safe "$PREFIX/share/ignis"
 
-  cp_safe "$source_dir/ignis" "$PREFIX/lib/ignis/ignis-bin"
-
-  chmod 755 "$PREFIX/lib/ignis/ignis-bin"
+  # The compiler finds PREFIX/share/ignis/std next to itself; no wrapper needed.
+  # `install` replaces the file instead of writing into a running binary.
+  install -m 755 "$source_dir/ignis" "$PREFIX/bin/ignis"
   rm -rf "$PREFIX/share/ignis/std"
   cp -r "$source_dir/std" "$PREFIX/share/ignis/std"
 
-  cat > "$PREFIX/bin/ignis" << EOF
-#!/usr/bin/env bash
-set -euo pipefail
+  # Older installs put the binary in lib/ignis behind a wrapper script. It goes
+  # only once the new binary is in place, so a failed install keeps the old one,
+  # and only the binary goes: anything else in lib/ignis is not ours.
+  if [[ -f "$PREFIX/lib/ignis/ignis-bin" ]]; then
+    info "Removing the previous wrapper layout: $PREFIX/lib/ignis/ignis-bin"
+    rm -f "$PREFIX/lib/ignis/ignis-bin"
+    rmdir "$PREFIX/lib/ignis" 2>/dev/null || true
+  fi
+}
 
-DEFAULT_STD_PATH="$PREFIX/share/ignis/std"
-export IGNIS_STD_PATH="\${IGNIS_STD_PATH:-\$DEFAULT_STD_PATH}"
-export IGNIS_HOME="\${IGNIS_HOME:-$PREFIX/share/ignis}"
+# The profile file the installer edits, and the shell flavor of its content
+# ("fish" or "posix"). IGNIS_PROFILE_FILE overrides the file only.
+detect_profile() {
+  local shell_name
+  shell_name="$(basename "${SHELL:-}")"
+  PROFILE_FLAVOR="posix"
+  # Only the installer's own conf.d/ignis.fish is written or deleted whole;
+  # any other profile gets just its marked block replaced or removed.
+  PROFILE_OWNED="false"
 
-exec "$PREFIX/lib/ignis/ignis-bin" "\$@"
-EOF
-  chmod 755 "$PREFIX/bin/ignis"
+  case "$shell_name" in
+    bash) PROFILE_FILE="$HOME/.bashrc" ;;
+    zsh) PROFILE_FILE="${ZDOTDIR:-$HOME}/.zshrc" ;;
+    fish)
+      PROFILE_FILE="$HOME/.config/fish/conf.d/ignis.fish"
+      PROFILE_FLAVOR="fish"
+      PROFILE_OWNED="true"
+      ;;
+    *) PROFILE_FILE="$HOME/.profile" ;;
+  esac
+
+  if [[ -n "${IGNIS_PROFILE_FILE:-}" ]]; then
+    PROFILE_FILE="$IGNIS_PROFILE_FILE"
+    PROFILE_OWNED="false"
+  fi
+}
+
+# Replaces the profile with the content of $2 without truncating it in place:
+# the new text is written next to the real file (a symlinked profile keeps its
+# link), takes the old file's mode, and is renamed over it. A failed write
+# leaves the original profile untouched.
+write_profile_atomically() {
+  local target="$1"
+  local content_file="$2"
+  local real
+  real="$(readlink -f -- "$target" 2>/dev/null)" || real="$target"
+  [[ -n "$real" ]] || real="$target"
+
+  local tmp
+  tmp="$(mktemp "$(dirname -- "$real")/.ignis-profile.XXXXXX")" || return 1
+  if ! cat "$content_file" > "$tmp"; then
+    rm -f "$tmp"
+    return 1
+  fi
+  if [[ -e "$real" ]]; then
+    chmod --reference="$real" "$tmp" 2>/dev/null || true
+  fi
+  if ! mv -f -- "$tmp" "$real"; then
+    rm -f "$tmp"
+    return 1
+  fi
+}
+
+profile_block() {
+  local bin_dir="$PREFIX/bin"
+  local std_dir="$PREFIX/share/ignis/std"
+
+  echo "$PROFILE_START_MARK"
+  if [[ "$PROFILE_FLAVOR" == "fish" ]]; then
+    echo "set -gx IGNIS_STD_PATH \"$std_dir\""
+    echo "fish_add_path \"$bin_dir\""
+  else
+    echo "export IGNIS_STD_PATH=\"$std_dir\""
+    echo "case \":\$PATH:\" in *\":$bin_dir:\"*) ;; *) export PATH=\"$bin_dir:\$PATH\" ;; esac"
+  fi
+  echo "$PROFILE_END_MARK"
+}
+
+# Print $1 without any marked ignis block (and the blank lines before it).
+strip_profile_block() {
+  awk -v start="$PROFILE_START_MARK" -v end="$PROFILE_END_MARK" '
+    $0 == start { skip = 1; pending = 0; next }
+    skip && $0 == end { skip = 0; next }
+    skip { next }
+    $0 == "" { pending++; next }
+    { for (i = 0; i < pending; i++) print ""; pending = 0; print }
+    END { for (i = 0; i < pending; i++) print "" }
+  ' "$1"
+}
+
+print_manual_profile_lines() {
+  echo "Add these lines to your shell profile:" >&2
+  profile_block | sed 's/^/  /' >&2
+}
+
+# Succeeds when $1 has no ignis markers or every start marker is followed by
+# its end marker. An unbalanced file is never rewritten: stripping it would
+# delete everything after a stray start marker.
+profile_markers_balanced() {
+  awk -v start="$PROFILE_START_MARK" -v end="$PROFILE_END_MARK" '
+    $0 == start { if (open) bad = 1; open = 1; next }
+    $0 == end { if (!open) bad = 1; open = 0; next }
+    END { exit (bad || open) ? 1 : 0 }
+  ' "$1"
+}
+
+# Sets PROFILE_STATE to "updated", "manual" (the user adds the lines) or
+# "unsafe" (the prefix cannot be quoted safely, nothing is printed or written).
+update_profile() {
+  detect_profile
+
+  if [[ "$PREFIX" == *[\"\$\`\\]* ]]; then
+    warn "The prefix contains \", \$, \` or \\: not editing the shell profile"
+    warn "Set IGNIS_STD_PATH and PATH yourself, or install under a plainer prefix"
+    PROFILE_STATE="unsafe"
+    return 0
+  fi
+
+  if [[ "$MODIFY_PATH" == "false" ]]; then
+    PROFILE_STATE="manual"
+  elif [[ -z "${IGNIS_PROFILE_FILE:-}" ]] && [[ ${EUID:-$(id -u)} -eq 0 ]] && [[ -n "${SUDO_USER:-}" ]]; then
+    warn "Running as root through sudo: not editing root's shell profile"
+    PROFILE_STATE="manual"
+  elif [[ "$PROFILE_OWNED" != "true" ]] && [[ -f "$PROFILE_FILE" ]] && ! profile_markers_balanced "$PROFILE_FILE"; then
+    warn "$PROFILE_FILE has an unbalanced '$PROFILE_START_MARK' / '$PROFILE_END_MARK' marker: not editing it"
+    PROFILE_STATE="manual"
+  fi
+
+  if [[ "$PROFILE_STATE" == "manual" ]]; then
+    if [[ "$DRY_RUN" == "true" ]]; then
+      print_manual_profile_lines
+    fi
+    return 0
+  fi
+
+  if [[ "$DRY_RUN" == "true" ]]; then
+    echo "[DRY-RUN] write to $PROFILE_FILE:"
+    profile_block | sed 's/^/[DRY-RUN]   /'
+    return 0
+  fi
+
+  mkdir -p "$(dirname "$PROFILE_FILE")"
+
+  if [[ "$PROFILE_OWNED" == "true" ]]; then
+    profile_block > "$PROFILE_FILE"
+  else
+    local tmp_profile
+    tmp_profile="$(mktemp)"
+    if [[ -f "$PROFILE_FILE" ]]; then
+      strip_profile_block "$PROFILE_FILE" > "$tmp_profile"
+    fi
+    if [[ -s "$tmp_profile" ]]; then
+      echo >> "$tmp_profile"
+    fi
+    profile_block >> "$tmp_profile"
+    if ! write_profile_atomically "$PROFILE_FILE" "$tmp_profile"; then
+      rm -f "$tmp_profile"
+      warn "Could not update $PROFILE_FILE; it was left unchanged"
+      PROFILE_STATE="manual"
+      return 0
+    fi
+    rm -f "$tmp_profile"
+  fi
+
+  PROFILE_STATE="updated"
 }
 
 # The binary `scripts/bootstrap.sh stage2` writes in a local checkout.
@@ -436,11 +611,12 @@ print_success() {
   info "Ignis installed successfully"
   echo
 
-  local bin_dir="$PREFIX/bin"
-  if [[ ":$PATH:" != *":$bin_dir:"* ]]; then
-    warn "'$bin_dir' is not currently in PATH"
-    echo "Add it with:"
-    echo "  export PATH=\"$bin_dir:\$PATH\""
+  if [[ "$PROFILE_STATE" == "updated" ]]; then
+    info "Updated $PROFILE_FILE (IGNIS_STD_PATH and PATH)"
+    echo "Open a new shell or run: source $PROFILE_FILE"
+    echo
+  elif [[ "$PROFILE_STATE" == "manual" ]]; then
+    print_manual_profile_lines
     echo
   fi
 
@@ -470,7 +646,7 @@ main() {
   check_prefix_writable
 
   VERSION="$(normalize_version "$VERSION")"
-  if [[ "$VERSION" == "latest" ]] && [[ "$BUILD_FROM_SOURCE" == "false" ]]; then
+  if [[ "$VERSION" == "latest" ]] && [[ "$BUILD_FROM_SOURCE" == "false" ]] && [[ -z "${IGNIS_INSTALL_PACKAGE_DIR:-}" ]]; then
     step "Resolving latest release..."
     VERSION="$(get_latest_version)"
   fi
@@ -482,7 +658,16 @@ main() {
   tmp_dir="$(mktemp -d)"
   trap 'if [[ -n "${tmp_dir:-}" ]]; then rm -rf "$tmp_dir"; fi' EXIT
 
-  if [[ "$BUILD_FROM_SOURCE" == "true" ]]; then
+  if [[ -n "${IGNIS_INSTALL_PACKAGE_DIR:-}" ]]; then
+    info "Using package directory $IGNIS_INSTALL_PACKAGE_DIR"
+    if [[ "$BUILD_FROM_SOURCE" == "true" ]]; then
+      warn "IGNIS_INSTALL_PACKAGE_DIR is set: ignoring --build"
+    fi
+    if [[ "$VERSION" != "latest" ]]; then
+      warn "IGNIS_INSTALL_PACKAGE_DIR is set: ignoring --version $VERSION"
+    fi
+    install_files "$IGNIS_INSTALL_PACKAGE_DIR"
+  elif [[ "$BUILD_FROM_SOURCE" == "true" ]]; then
     build_from_source "$tmp_dir" "$VERSION"
     install_files "$tmp_dir/pkg"
   elif [[ "$REMOTE_MODE" == "false" ]] && [[ -f "$PROJECT_ROOT/ignis" ]] && [[ -d "$PROJECT_ROOT/std" ]]; then
@@ -502,6 +687,8 @@ main() {
     download_release "$arch" "$VERSION" "$tmp_dir"
     install_files "$tmp_dir/pkg"
   fi
+
+  update_profile
 
   if [[ "$DRY_RUN" == "true" ]]; then
     echo

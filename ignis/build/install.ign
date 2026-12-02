@@ -1,0 +1,426 @@
+import Env from "std::env";
+import Fs from "std::fs";
+import Path from "std::path";
+import Test from "std::test";
+
+import fingerprintCurrentExePath from "./fingerprint";
+
+/// The std an installed compiler ships with: `<prefix>/share/ignis/std` for a
+/// binary at `<prefix>/bin/ignis`, when that directory holds a `manifest.toml`.
+export function installedStdRootFor(executable: &Path::PathBuf): Option<Path::PathBuf> {
+  let Option::SOME(binDirectory) = executable.parent() else {
+    return Option::NONE;
+  };
+  let Option::SOME(prefix) = binDirectory.parent() else {
+    return Option::NONE;
+  };
+
+  let stdRoot: Path::PathBuf = prefix.join("share").join("ignis").join("std");
+
+  if (!Fs::exists(stdRoot.join("manifest.toml").asStr())) {
+    return Option::NONE;
+  }
+
+  return Option::SOME(stdRoot);
+}
+
+/// The std next to the running compiler, as `installedStdRootFor` finds it.
+export function installedStdRoot(): Option<Path::PathBuf> {
+  let Option::SOME(executable) = fingerprintCurrentExePath() else {
+    return Option::NONE;
+  };
+
+  return installedStdRootFor(&executable);
+}
+
+/// Sets `IGNIS_STD_PATH` to the std installed next to the running compiler
+/// when the variable is unset, so every consumer of the variable (the build,
+/// `init`, the language server, child processes) sees the same default.
+/// Returns whether it did.
+///
+/// `--std-path` and a project's `std_path` still win, because they are
+/// consulted before `IGNIS_STD_PATH`.
+export function applyInstalledStdRoot(): boolean {
+  if (let Option::SOME(_) = Env::get("IGNIS_STD_PATH")) {
+    return false;
+  }
+
+  let Option::SOME(stdRoot) = installedStdRoot() else {
+    return false;
+  };
+
+  return Env::set("IGNIS_STD_PATH", stdRoot.asStr());
+}
+
+/// Where the compiler found the std root, in the order it consults them.
+export enum StdSource {
+  FLAG,
+  PROJECT,
+  ENVIRONMENT,
+  INSTALLED,
+}
+
+/// The label `ignis doctor` prints for the source of the std root.
+export function stdSourceLabel(source: StdSource): str {
+  return match (source) {
+    StdSource::FLAG -> "--std-path",
+    StdSource::PROJECT -> "ignis.toml",
+    StdSource::ENVIRONMENT -> "IGNIS_STD_PATH",
+    StdSource::INSTALLED -> "next to the binary",
+  };
+}
+
+/// A std root and the source that named it.
+export record StdCandidate {
+  public source: StdSource;
+  public root: String;
+}
+
+/// The std root the compiler uses: `--std-path`, then the project's `std_path`,
+/// then `IGNIS_STD_PATH` as the user set it, then the std next to the binary.
+/// The first candidate present wins, whether or not it holds a std.
+export function chooseStdCandidate(
+  flag: Option<String>,
+  project: Option<String>,
+  environment: Option<String>,
+  installed: Option<String>,
+): Option<StdCandidate> {
+  if (let Option::SOME(root) = flag) {
+    return Option::SOME(StdCandidate { source: StdSource::FLAG, root: root });
+  }
+
+  if (let Option::SOME(root) = project) {
+    return Option::SOME(StdCandidate { source: StdSource::PROJECT, root: root });
+  }
+
+  if (let Option::SOME(root) = environment) {
+    return Option::SOME(StdCandidate { source: StdSource::ENVIRONMENT, root: root });
+  }
+
+  if (let Option::SOME(root) = installed) {
+    return Option::SOME(StdCandidate { source: StdSource::INSTALLED, root: root });
+  }
+
+  return Option::NONE;
+}
+
+/// A tool `ignis doctor` looks for on `PATH`: the name asked for and the path
+/// it resolved to.
+export record DoctorTool {
+  public name: String;
+  public path: Option<String>;
+}
+
+/// An optional native header a std module links against, and whether the C
+/// compiler found it. `note` says how to install it when it is missing.
+export record DoctorHeader {
+  public module: String;
+  public header: String;
+  public found: boolean;
+  public note: String;
+}
+
+/// Everything `ignis doctor` reports.
+export record DoctorReport {
+  public version: String;
+  public executable: Option<String>;
+  public std: Option<StdCandidate>;
+  public stdHasManifest: boolean;
+  public cc: DoctorTool;
+  public ar: DoctorTool;
+  public headers: Vector<DoctorHeader>;
+}
+
+function doctorStdText(report: &DoctorReport): String {
+  let Option::SOME(candidate) = &report.std else {
+    return String::create("not found: use --std-path or set IGNIS_STD_PATH");
+  };
+
+  if (!report.stdHasManifest) {
+    return `not found: ${candidate.root.toStr()} (from ${stdSourceLabel(candidate.source)}) has no manifest.toml; use --std-path or set IGNIS_STD_PATH`;
+  }
+
+  return `${candidate.root.toStr()} (from ${stdSourceLabel(candidate.source)})`;
+}
+
+function doctorToolText(tool: &DoctorTool): String {
+  return match (&tool.path) {
+    Option::SOME(path) -> path.clone(),
+    Option::NONE -> `${tool.name.toStr()} not found on PATH`,
+  };
+}
+
+/// The text `ignis doctor` prints, one line per fact, without a trailing newline.
+export function doctorReportText(report: &DoctorReport): String {
+  let mut text: String = report.version.clone();
+
+  text.pushStr("\nbinary  ");
+  match (&report.executable) {
+    Option::SOME(path) -> text.push(&path),
+    Option::NONE -> text.pushStr("unknown"),
+  };
+
+  text.pushStr("\nstd     ");
+  let stdText: String = doctorStdText(report);
+  text.push(&stdText);
+  text.pushStr("\ncc      ");
+  let ccText: String = doctorToolText(&report.cc);
+  text.push(&ccText);
+  text.pushStr("\nar      ");
+  let arText: String = doctorToolText(&report.ar);
+  text.push(&arText);
+
+  if (report.headers.length() > 0) {
+    text.pushStr("\nnative headers (optional):");
+  }
+
+  let mut index: u64 = 0;
+
+  while (index < report.headers.length()) {
+    let Option::SOME(entry) = report.headers.get(index) else {
+      break;
+    };
+
+    index += 1;
+
+    text.pushStr("\n  ");
+    text.push(&entry.module);
+    text.pushStr("  ");
+    text.push(&entry.header);
+    text.pushStr("  ");
+
+    if (entry.found) {
+      text.pushStr("found");
+    } else {
+      text.pushStr("missing: ");
+      text.push(&entry.note);
+    }
+  }
+
+  return text;
+}
+
+/// 0 when the std, the C compiler and `ar` are present, 1 otherwise. Optional
+/// native headers never decide it.
+export function doctorExitCode(report: &DoctorReport): i32 {
+  if (report.std.isSome() && report.stdHasManifest && report.cc.path.isSome() && report.ar.path.isSome()) {
+    return 0;
+  }
+
+  return 1;
+}
+
+function installTestPrefix(name: str): Path::PathBuf {
+  let Result::OK(prefix) = Fs::createTempDir(name) else {
+    Test::fail();
+    return Path::PathBuf::create("/nonexistent");
+  };
+
+  return prefix;
+}
+
+/// A binary under `<prefix>/bin` finds the std installed under
+/// `<prefix>/share/ignis/std`.
+@test
+function installedStdRootFindsTheSharedStd(): void {
+  let prefix: Path::PathBuf = installTestPrefix("ignis-install-found");
+  let stdRoot: Path::PathBuf = prefix.join("share").join("ignis").join("std");
+  Test::assert(Fs::createDirAll(stdRoot.asStr()).isOk());
+  Test::assert(Fs::write(stdRoot.join("manifest.toml").asStr(), "[modules]\n").isOk());
+
+  let executable: Path::PathBuf = prefix.join("bin").join("ignis");
+  let Option::SOME(found) = installedStdRootFor(&executable) else {
+    Test::fail();
+    return;
+  };
+
+  Test::assertEq<str>(found.asStr(), stdRoot.asStr());
+}
+
+/// A std directory without a manifest is not an installed std.
+@test
+function installedStdRootNeedsAManifest(): void {
+  let prefix: Path::PathBuf = installTestPrefix("ignis-install-bare");
+  let stdRoot: Path::PathBuf = prefix.join("share").join("ignis").join("std");
+  Test::assert(Fs::createDirAll(stdRoot.asStr()).isOk());
+
+  let executable: Path::PathBuf = prefix.join("bin").join("ignis");
+  Test::assert(installedStdRootFor(&executable).isNone());
+}
+
+function doctorTestTool(name: str, path: Option<str>): DoctorTool {
+  let resolved: Option<String> = match (path) {
+    Option::SOME(value) -> Option::SOME(String::create(value)),
+    Option::NONE -> Option::NONE,
+  };
+
+  return DoctorTool { name: String::create(name), path: resolved };
+}
+
+function doctorTestReport(
+  std: Option<StdCandidate>,
+  cc: Option<str>,
+  ar: Option<str>
+): DoctorReport {
+  let mut headers: Vector<DoctorHeader> = Vector::new<DoctorHeader>();
+  headers.push(DoctorHeader {
+    module: String::create("sqlite3"),
+    header: String::create("sqlite3.h"),
+    found: true,
+    note: String::create(""),
+  });
+
+  let stdPresent: boolean = std.isSome();
+
+  return DoctorReport {
+    version: String::create("ignis 1.2.3"),
+    executable: Option::SOME(String::create("/opt/ignis/bin/ignis")),
+    stdHasManifest: stdPresent,
+    std: std,
+    cc: doctorTestTool("cc", cc),
+    ar: doctorTestTool("ar", ar),
+    headers: headers,
+  };
+}
+
+/// `--std-path`, then `ignis.toml`, then `IGNIS_STD_PATH`, then the std next
+/// to the binary: the first candidate present wins, and each has its label.
+@test
+function chooseStdCandidateFollowsThePrecedence(): void {
+  let all: Option<StdCandidate> = chooseStdCandidate(
+    Option::SOME(String::create("/flag")),
+    Option::SOME(String::create("/project")),
+    Option::SOME(String::create("/environment")),
+    Option::SOME(String::create("/installed")),
+  );
+  let Option::SOME(first) = all else {
+    Test::fail();
+    return;
+  };
+  Test::assertEq<str>(stdSourceLabel(first.source), "--std-path");
+  Test::assertEq<str>(first.root.toStr(), "/flag");
+
+  let noFlag: Option<StdCandidate> = chooseStdCandidate(
+    Option::NONE,
+    Option::SOME(String::create("/project")),
+    Option::SOME(String::create("/environment")),
+    Option::SOME(String::create("/installed")),
+  );
+  let Option::SOME(second) = noFlag else {
+    Test::fail();
+    return;
+  };
+  Test::assertEq<str>(stdSourceLabel(second.source), "ignis.toml");
+  Test::assertEq<str>(second.root.toStr(), "/project");
+
+  let environmentOnward: Option<StdCandidate> = chooseStdCandidate(
+    Option::NONE,
+    Option::NONE,
+    Option::SOME(String::create("/environment")),
+    Option::SOME(String::create("/installed")),
+  );
+  let Option::SOME(third) = environmentOnward else {
+    Test::fail();
+    return;
+  };
+  Test::assertEq<str>(stdSourceLabel(third.source), "IGNIS_STD_PATH");
+  Test::assertEq<str>(third.root.toStr(), "/environment");
+
+  let installedOnly: Option<StdCandidate> = chooseStdCandidate(
+    Option::NONE,
+    Option::NONE,
+    Option::NONE,
+    Option::SOME(String::create("/installed")),
+  );
+  let Option::SOME(fourth) = installedOnly else {
+    Test::fail();
+    return;
+  };
+  Test::assertEq<str>(stdSourceLabel(fourth.source), "next to the binary");
+  Test::assertEq<str>(fourth.root.toStr(), "/installed");
+
+  Test::assert(chooseStdCandidate(Option::NONE, Option::NONE, Option::NONE, Option::NONE).isNone());
+}
+
+@test
+function doctorReportTextListsEveryFact(): void {
+  let std: Option<StdCandidate> = Option::SOME(StdCandidate {
+    source: StdSource::INSTALLED,
+    root: String::create("/opt/ignis/share/ignis/std"),
+  });
+  let report: DoctorReport = doctorTestReport(std, Option::SOME("/usr/bin/cc"), Option::SOME("/usr/bin/ar"));
+
+  Test::assertEq<str>(
+    doctorReportText(&report).toStr(),
+    "ignis 1.2.3\nbinary  /opt/ignis/bin/ignis\nstd     /opt/ignis/share/ignis/std (from next to the binary)\ncc      /usr/bin/cc\nar      /usr/bin/ar\nnative headers (optional):\n  sqlite3  sqlite3.h  found",
+  );
+  Test::assertEq<i32>(doctorExitCode(&report), 0);
+}
+
+@test
+function doctorReportTextNamesWhatIsMissing(): void {
+  let mut report: DoctorReport = doctorTestReport(Option::NONE, Option::NONE, Option::NONE);
+  report.executable = Option::NONE;
+  report.headers = Vector::new<DoctorHeader>();
+  report.headers.push(DoctorHeader {
+    module: String::create("sqlite3"),
+    header: String::create("sqlite3.h"),
+    found: false,
+    note: String::create("install it"),
+  });
+
+  Test::assertEq<str>(
+    doctorReportText(&report).toStr(),
+    "ignis 1.2.3\nbinary  unknown\nstd     not found: use --std-path or set IGNIS_STD_PATH\ncc      cc not found on PATH\nar      ar not found on PATH\nnative headers (optional):\n  sqlite3  sqlite3.h  missing: install it",
+  );
+  Test::assertEq<i32>(doctorExitCode(&report), 1);
+}
+
+/// A std root without a manifest is reported as not found, and fails the run.
+@test
+function doctorReportTextRejectsAStdWithoutAManifest(): void {
+  let std: Option<StdCandidate> = Option::SOME(StdCandidate {
+    source: StdSource::FLAG,
+    root: String::create("/bare"),
+  });
+  let mut report: DoctorReport = doctorTestReport(std, Option::SOME("/usr/bin/cc"), Option::SOME("/usr/bin/ar"));
+  report.stdHasManifest = false;
+
+  let expected: String = String::create("std     not found: /bare (from --std-path) has no manifest.toml;");
+  Test::assertEq<boolean>(doctorReportText(&report).contains(&expected), true);
+  Test::assertEq<i32>(doctorExitCode(&report), 1);
+}
+
+/// Each required part decides the exit code on its own; a missing optional
+/// header never does.
+@test
+function doctorExitCodeNeedsStdCompilerAndArchiver(): void {
+  let std: Option<StdCandidate> = Option::SOME(StdCandidate {
+    source: StdSource::ENVIRONMENT,
+    root: String::create("/std"),
+  });
+
+  let noCompiler: DoctorReport = doctorTestReport(std, Option::NONE, Option::SOME("/usr/bin/ar"));
+  Test::assertEq<i32>(doctorExitCode(&noCompiler), 1);
+
+  let std2: Option<StdCandidate> = Option::SOME(StdCandidate {
+    source: StdSource::ENVIRONMENT,
+    root: String::create("/std"),
+  });
+  let noArchiver: DoctorReport = doctorTestReport(std2, Option::SOME("/usr/bin/cc"), Option::NONE);
+  Test::assertEq<i32>(doctorExitCode(&noArchiver), 1);
+
+  let std3: Option<StdCandidate> = Option::SOME(StdCandidate {
+    source: StdSource::ENVIRONMENT,
+    root: String::create("/std"),
+  });
+  let mut missingHeader: DoctorReport = doctorTestReport(std3, Option::SOME("/usr/bin/cc"), Option::SOME("/usr/bin/ar"));
+  missingHeader.headers = Vector::new<DoctorHeader>();
+  missingHeader.headers.push(DoctorHeader {
+    module: String::create("sqlite3"),
+    header: String::create("sqlite3.h"),
+    found: false,
+    note: String::create("install it"),
+  });
+  Test::assertEq<i32>(doctorExitCode(&missingHeader), 0);
+}

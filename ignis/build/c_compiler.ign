@@ -7,6 +7,8 @@ import
 from "@compiler::diagnostics";
 import Output from "@compiler::output";
 
+import missingHeaderOf, nativeHeaderNote from "./native_deps";
+
 import Env from "std::env";
 import Fs from "std::fs";
 import Io from "std::io";
@@ -61,6 +63,12 @@ function toolchainErrorDiag(code: str, error: &ToolchainError): DiagnosticBag {
   );
 
   diagnostic.addNote(error.stderr.toStr());
+
+  if (code == ToolchainDiagnosticCode::COMPILE_FAILED) {
+    if (let Option::SOME(header) = missingHeaderOf(&error.stderr)) {
+      diagnostic.addNote(nativeHeaderNote(&header).toStr());
+    }
+  }
 
   let mut bag: DiagnosticBag = DiagnosticBag::init();
   bag.push(diagnostic);
@@ -538,4 +546,38 @@ function cCompilerErrorDiagHasCode(): void {
 
   // Bag must be non-empty.
   Test::assert(bag.length() > 0);
+}
+
+/// A compile that fails on a missing C header carries the install note after
+/// the compiler's own stderr, and any other compile failure carries only stderr.
+@test
+function cCompilerErrorDiagNotesAMissingHeader(): void {
+  let missing: ToolchainError = ToolchainError::new(
+    "gcc",
+    "compilation",
+    "a.c:75:10: fatal error: sqlite3.h: No such file or directory\n",
+  );
+  let bag: DiagnosticBag = toolchainErrorDiag(ToolchainDiagnosticCode::COMPILE_FAILED, &missing);
+  let Option::SOME(diagnostic) = bag.get(0) else {
+    Test::fail();
+    return;
+  };
+
+  Test::assertEq<u64>(diagnostic.notes.length(), 2);
+  let Option::SOME(note) = diagnostic.notes.get(1) else {
+    Test::fail();
+    return;
+  };
+  Test::assertEq<str>(
+    note.message.toStr(),
+    "std::sqlite3 needs the SQLite development headers (sqlite3.h): install libsqlite3-dev (Debian/Ubuntu), sqlite-devel (Fedora) or pkgs.sqlite (Nix)",
+  );
+
+  let syntax: ToolchainError = ToolchainError::new("gcc", "compilation", "a.c:1:5: error: expected ';'\n");
+  let plain: DiagnosticBag = toolchainErrorDiag(ToolchainDiagnosticCode::COMPILE_FAILED, &syntax);
+  let Option::SOME(plainDiagnostic) = plain.get(0) else {
+    Test::fail();
+    return;
+  };
+  Test::assertEq<u64>(plainDiagnostic.notes.length(), 1);
 }

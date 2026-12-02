@@ -72,7 +72,7 @@ import Linker from "./build/linker";
 import BuildOverrides, DiscoveryResult, DocDiscovery, Resolver from "./build/resolver";
 import BuildModuleKind from "./build/module_graph";
 import SourceOverrides from "./build/sources";
-import StdManifestHeader from "./build/manifest";
+import Manifest, StdManifestHeader from "./build/manifest";
 import SymbolNames from "./abi/symbols";
 import
   FixtureCase,
@@ -85,8 +85,22 @@ from "./build/fixture_tests";
 import
   BuildFingerprint,
   fingerprintCompilerIdentityIsKnown,
+  fingerprintCurrentExePath,
   fingerprintHashFile,
+  fingerprintResolveThroughPath,
 from "./build/fingerprint";
+import
+  DoctorHeader,
+  DoctorReport,
+  DoctorTool,
+  StdCandidate,
+  applyInstalledStdRoot,
+  chooseStdCandidate,
+  doctorExitCode,
+  doctorReportText,
+  installedStdRoot,
+from "./build/install";
+import nativeHeaderNote from "./build/native_deps";
 import
   StampVerdict,
   stampInvalidate,
@@ -1108,7 +1122,13 @@ export function toolchainLinkLibrariesFor(
 /// module's own file or any file in the module's directory, so importing
 /// `std::sqlite3::statement` alone still pulls the library.
 function manifestLibraryInUse(entry: &StdManifestLib, usedStdPaths: &Vector<String>): boolean {
-  let directory: String = manifestModuleDirectory(&entry.path);
+  return manifestModuleInUse(&entry.path, usedStdPaths);
+}
+
+/// Whether the std module registered at `modulePath` is in use: a used path is
+/// the module's own file or any file in the module's directory.
+function manifestModuleInUse(modulePath: &String, usedStdPaths: &Vector<String>): boolean {
+  let directory: String = manifestModuleDirectory(modulePath);
   let separator: u8 = '/' as u8;
 
   let mut index: u64 = 0;
@@ -1118,7 +1138,7 @@ function manifestLibraryInUse(entry: &StdManifestLib, usedStdPaths: &Vector<Stri
       break;
     };
 
-    if (used.equals(&entry.path)) {
+    if (used.equals(modulePath)) {
       return true;
     }
 
@@ -2672,7 +2692,8 @@ export function compileDiscovered(
   hooks.projectRoot = discovery.root.toString();
   hooks.stdRoot = discovery.stdRoot.toString();
   hooks.exportStatics = exportAll;
-  hooks.linkHeaders = codegenLinkHeaders(&discovery.linkHeaders);
+  let usedStdPaths: Vector<String> = usedStdModulePaths(&*discovery);
+  hooks.linkHeaders = codegenLinkHeaders(&discovery.linkHeaders, &usedStdPaths);
 
   if (options.stdArchive) {
     hooks.foreignDefinitions = stdArchiveDefinitions(&mut defStore, &lirResult.program, &infos);
@@ -2771,13 +2792,23 @@ export function compileDiscovered(
   };
 }
 
-/// The std manifest's `[linking.*]` headers, which a hosted unit includes.
-function codegenLinkHeaders(headers: &Vector<StdManifestHeader>): Vector<CodegenC::LinkHeader> {
+/// The std manifest's `[linking.*]` headers a hosted unit includes: those of
+/// sections that name no `[modules]` entry, and those of the modules the build
+/// reaches, so a program that never reaches `std::sqlite3` does not need
+/// `sqlite3.h` installed.
+export function codegenLinkHeaders(
+  headers: &Vector<StdManifestHeader>,
+  usedStdPaths: &Vector<String>
+): Vector<CodegenC::LinkHeader> {
   let mut linkHeaders: Vector<CodegenC::LinkHeader> = Vector::new<CodegenC::LinkHeader>();
   let mut index: u64 = 0;
 
   while (index < headers.length()) {
-    if (let Option::SOME(header) = headers.get(index)) {
+    let Option::SOME(header) = headers.get(index) else {
+      break;
+    };
+
+    if (header.modulePath.length() == 0 || manifestModuleInUse(&header.modulePath, usedStdPaths)) {
       linkHeaders.push(CodegenC::LinkHeader {
         name: header.name.clone(),
         quoted: header.quoted,
@@ -6722,14 +6753,195 @@ function main(): i32 {
     Output::configureProgress(options.progress);
   }
 
-  let status: i32 = runCommand(&mut sourceMap, &options);
+  let userStdPath: Option<String> = Env::get("IGNIS_STD_PATH");
+  applyInstalledStdRoot();
+  let status: i32 = runCommand(&mut sourceMap, &options, &userStdPath);
 
   Output::endProgress();
   return status;
 }
 
+/// The tool `name` resolved the way a build finds it: through `PATH`, or as
+/// given when it already names a path.
+function doctorTool(name: str): DoctorTool {
+  let mut resolved: Option<String> = Option::NONE;
+
+  if (String::create(name).indexOfCharFrom('/', 0).isSome()) {
+    if (Fs::exists(name)) {
+      resolved = Option::SOME(String::create(name));
+    }
+  } else if (let Option::SOME(path) = fingerprintResolveThroughPath(name)) {
+    resolved = Option::SOME(path.toString());
+  }
+
+  return DoctorTool { name: String::create(name), path: resolved };
+}
+
+/// The std root of the project that contains the current directory, when its
+/// `ignis.toml` names one. A project that names none falls back to
+/// `IGNIS_STD_PATH` while it loads, so the variable is set aside for the load
+/// to keep the two sources apart. Load errors mean the project names none.
+function doctorProjectStdRoot(
+  sourceMap: &mut SourceMap,
+  userStdPath: &Option<String>
+): Option<String> {
+  let Result::OK(currentDirectory) = Env::currentDir() else {
+    return Option::NONE;
+  };
+
+  let Option::SOME(configPath) = Config::findProjectFile(&currentDirectory) else {
+    return Option::NONE;
+  };
+
+  Env::unset("IGNIS_STD_PATH");
+  let loaded: Result<ResolvedProject, DiagnosticBag> = Config::loadProjectFile(sourceMap, &configPath);
+
+  if (let Option::SOME(value) = userStdPath) {
+    Env::set("IGNIS_STD_PATH", value.toStr());
+  }
+
+  let Result::OK(project) = loaded else {
+    return Option::NONE;
+  };
+
+  return project.stdRootText();
+}
+
+/// Whether `compiler` finds `header`, by preprocessing a unit that includes it.
+function doctorHeaderFound(compiler: &String, header: &StdManifestHeader): boolean {
+  let Result::OK(scratch) = Fs::createTempDir("ignis-doctor") else {
+    return false;
+  };
+
+  let unit: Path::PathBuf = scratch.join("probe.c");
+  let include: String = header.quoted ? `#include "${header.name.toStr()}"\n` : `#include <${header.name.toStr()}>\n`;
+  let mut found: boolean = false;
+
+  if (Fs::write(&unit, include.toStr()).isOk()) {
+    let mut command: Process::Command = Process::Command::new(compiler.toStr());
+    command.arg("-E");
+    command.arg(unit.asStr());
+    command.arg("-o");
+    command.arg("/dev/null");
+
+    if (let Result::OK(out) = command.output()) {
+      found = out.status().success;
+    }
+  }
+
+  let _removed = Fs::removeDirAll(&scratch);
+  return found;
+}
+
+/// The optional native headers the std manifest names: every `[linking.*]`
+/// header of a std module other than the always-present `libc` and `math`.
+function doctorHeaders(
+  sourceMap: &mut SourceMap,
+  stdRoot: &String,
+  compiler: &String,
+  compilerFound: boolean
+): Vector<DoctorHeader> {
+  let mut headers: Vector<DoctorHeader> = Vector::new<DoctorHeader>();
+  let manifestPath: Path::PathBuf = Path::PathBuf::fromString(stdRoot).join("manifest.toml");
+
+  let Result::OK(manifest) = Manifest::loadFile(sourceMap, &manifestPath) else {
+    return headers;
+  };
+
+  let mut index: u64 = 0;
+
+  while (index < manifest.headers.length()) {
+    let Option::SOME(header) = manifest.headers.get(index) else {
+      break;
+    };
+
+    index += 1;
+
+    if (header.modulePath.length() == 0 || header.module.equals("libc") || header.module.equals("math")) {
+      continue;
+    }
+
+    let found: boolean = compilerFound && doctorHeaderFound(compiler, header);
+
+    headers.push(DoctorHeader {
+      module: header.module.clone(),
+      header: header.name.clone(),
+      found: found,
+      note: compilerFound ? nativeHeaderNote(&header.name) : String::create("no C compiler to look for it"),
+    });
+  }
+
+  return headers;
+}
+
+/// `ignis doctor`: report the compiler, the std root and where it came from,
+/// the C toolchain and the optional native headers. Exits 1 when the std, the
+/// C compiler or `ar` is missing.
+function runDoctor(
+  sourceMap: &mut SourceMap,
+  options: &CliOptions,
+  userStdPath: &Option<String>
+): i32 {
+  let installed: Option<String> = match (installedStdRoot()) {
+    Option::SOME(root) -> Option::SOME(root.toString()),
+    Option::NONE -> Option::NONE,
+  };
+
+  let candidate: Option<StdCandidate> = chooseStdCandidate(
+    cloneOptionalText(&options.stdPath),
+    doctorProjectStdRoot(sourceMap, userStdPath),
+    cloneOptionalText(userStdPath),
+    installed,
+  );
+
+  let mut stdHasManifest: boolean = false;
+
+  if (let Option::SOME(chosen) = &candidate) {
+    stdHasManifest = Fs::exists(Path::PathBuf::fromString(&chosen.root).join("manifest.toml").asStr());
+  }
+
+  let compilerName: String = match (&options.cc) {
+    Option::SOME(name) -> name.clone(),
+    Option::NONE -> String::create("cc"),
+  };
+
+  let compiler: DoctorTool = doctorTool(compilerName.toStr());
+  let mut headers: Vector<DoctorHeader> = Vector::new<DoctorHeader>();
+
+  if (stdHasManifest) {
+    if (let Option::SOME(chosen) = &candidate) {
+      headers = doctorHeaders(sourceMap, &chosen.root, &compilerName, compiler.path.isSome());
+    }
+  }
+
+  let executable: Option<String> = match (fingerprintCurrentExePath()) {
+    Option::SOME(path) -> Option::SOME(path.toString()),
+    Option::NONE -> Option::NONE,
+  };
+
+  let report: DoctorReport = DoctorReport {
+    version: versionText(),
+    executable: executable,
+    std: candidate,
+    stdHasManifest: stdHasManifest,
+    cc: compiler,
+    ar: doctorTool("ar"),
+    headers: headers,
+  };
+
+  Output::data(doctorReportText(&report));
+  return doctorExitCode(&report);
+}
+
 /// Run the command `options` selects and return the process exit code.
-function runCommand(sourceMap: &mut SourceMap, options: &CliOptions): i32 {
+///
+/// `userStdPath` is `IGNIS_STD_PATH` as the user set it, before the compiler
+/// defaulted it to the std next to the binary.
+function runCommand(
+  sourceMap: &mut SourceMap,
+  options: &CliOptions,
+  userStdPath: &Option<String>
+): i32 {
   if (let CliCommand::HELP = options.command) {
     Output::data(helpText());
     return 0;
@@ -6746,6 +6958,10 @@ function runCommand(sourceMap: &mut SourceMap, options: &CliOptions): i32 {
 
   if (let CliCommand::CHECK_STD = options.command) {
     return runCheckStd(sourceMap, options);
+  }
+
+  if (let CliCommand::DOCTOR = options.command) {
+    return runDoctor(sourceMap, options, userStdPath);
   }
 
   if (let CliCommand::FMT = options.command) {

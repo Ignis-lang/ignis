@@ -23,6 +23,7 @@ Commands:
 - `init` - Create or initialize an Ignis project.
 - `build-std` - Build standard library artifacts.
 - `check-std` - Check standard library codegen output.
+- `doctor` - Report the installation: compiler, standard library and C toolchain.
 - `lsp` - Start the language server.
 
 `ignis --help` lists every command and flag. Without a command, `ignis <path>`
@@ -112,7 +113,8 @@ Compile source code in one of two modes:
 A `.ign` argument always selects single file mode, whether the path is
 absolute, relative or goes through `..`, even when an `ignis.toml` governs the
 file. That `ignis.toml` is not read: the file gets the standard library from
-`--std-path` or `IGNIS_STD_PATH` (one of them is required), no
+`--std-path` or `IGNIS_STD_PATH`, or the std installed next to the binary (see
+[Where the std comes from](#where-the-std-comes-from)), no
 `[aliases]`, no `[features]` and none of the project's `[build]` settings, and
 its artifacts go to the working directory. To build a project, pass its
 directory or no path. The same rule applies to `ignis check` and `ignis test`.
@@ -357,7 +359,41 @@ ignis check-std -o out
 `-o` / `--output-dir` names the directory the emitted C is written to (default `build`).
 
 - It emits one translation unit for the whole library, `<dir>/ignis_std.c`, and writes no `ignis_std.h`.
-- It resolves the std root the way `build-std` does: a governing `ignis.toml` `std_path` wins over `IGNIS_STD_PATH`.
+- It resolves the std root the way `build-std` does: a governing `ignis.toml` `std_path` wins over `IGNIS_STD_PATH`, and the std next to the binary is the last fallback.
+
+## `ignis doctor`
+
+Report how the installed compiler is set up.
+
+```bash
+ignis doctor
+ignis doctor --std-path /opt/ignis/share/ignis/std --cc clang
+```
+
+```text
+ignis 0.4.0
+binary  /home/me/.local/bin/ignis
+std     /home/me/.local/share/ignis/std (from next to the binary)
+cc      /usr/bin/cc
+ar      /usr/bin/ar
+native headers (optional):
+  sqlite3  sqlite3.h  found
+```
+
+- `binary` is the running compiler; `std` is the std root and the source that named it (`--std-path`, `ignis.toml`, `IGNIS_STD_PATH` or next to the binary), or `not found`; `cc` and `ar` are the tools found on `PATH` (`--cc` names another compiler).
+- `native headers` lists the C headers that std modules need beyond libc and libm (today `std::sqlite3`), each probed with the C compiler. A missing one prints the package to install.
+- The std counts as found only when its root holds a `manifest.toml`.
+- Exit code: 0 when the std, the C compiler and `ar` are all present, 1 otherwise. A missing native header never fails it.
+- It accepts only `--std-path <DIR>` and `--cc <CC>`; any other argument is `error: unknown argument: <arg>`.
+
+## Where the std comes from
+
+A build, check or test takes the std root from the first of these that is set:
+
+1. `--std-path <DIR>`.
+2. `std_path` in the governing `ignis.toml`.
+3. `IGNIS_STD_PATH`.
+4. The std next to the binary: `<prefix>/share/ignis/std` for a compiler at `<prefix>/bin/ignis`, when that directory holds a `manifest.toml`. `scripts/install.sh` installs it there.
 
 ## `ignis lsp`
 
