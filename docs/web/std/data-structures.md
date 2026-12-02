@@ -45,8 +45,10 @@ function main(): i32 {
 }
 ```
 
-Reach for it when you need concatenation, trimming, splitting or cloning — and whenever you want to
-store a string inside a `Vector`, `HashMap` or `HashSet`, since those need an owned value.
+Reach for it when you need to build or change text (`pushStr`, `concat`), cut it up (`split`, `lines`,
+`trimAsciiWhitespace`, `find`) or read numbers out of it (`parse`) — and whenever you want to store
+a string inside a `Vector`, `HashMap` or `HashSet`, since those need an owned value. The
+[strings guide](/docs/std/strings) walks through each of these.
 
 ## Arrays and Vector
 
@@ -79,7 +81,8 @@ function main(): i32 {
 ```
 
 It carries the operations you would expect — `push`, `pop`, `get`, `getMut`, `clear`, `map`,
-`filter`, `fold`, sorting.
+`filter`, `fold`, sorting with `sort` and `sorted`, and numeric aggregates such as `sum` and `max`.
+The [collections guide](/docs/std/collections) covers them, including which ones consume the vector.
 
 The rule is short: compile-time size, use the array; runtime size, use the vector.
 
@@ -124,7 +127,8 @@ function main(): i32 {
 ```
 
 `get` hands back an `Option`, so a missing key is a case you handle rather than a sentinel you
-remember to check.
+remember to check. Counting with `getOrInsert`, getting the pairs out with `intoEntries` and sorting
+them are covered in the [collections guide](/docs/std/collections).
 
 Do not reach for it when order matters, when you need range queries, or when the collection is tiny
 and fixed — an array is simpler and faster at that size.
