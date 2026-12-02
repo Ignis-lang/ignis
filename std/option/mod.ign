@@ -205,7 +205,8 @@ export enum Option<S> {
   ///
   /// # Panics
   ///
-  /// Panics with `"Option is None"` if the option is `NONE`.
+  /// Panics if the option is `NONE`, naming the caller's location and the
+  /// option type: `called unwrap() on NONE (Option<i32>)`.
   ///
   /// # Example
   ///
@@ -215,12 +216,34 @@ export enum Option<S> {
   /// let val: i32 = x.unwrap();  // 42
   ///
   /// let y: Option<i32> = Option::NONE;
-  /// // y.unwrap();  // PANIC: "Option is None"
+  /// // y.unwrap();  // panic at <file>:<line>:<column>: called unwrap() on NONE (Option<i32>)
   /// ```
+  @trackCaller
   public unwrap(self): S {
     return match (self) {
       Option::SOME(s) -> s,
-      Option::NONE -> @panic("Option is None"),
+      Option::NONE -> @panic(`called unwrap() on NONE (Option<${@typeName<S>()}>)`.toStr()),
+    };
+  }
+
+  /// Extracts the contained value, panicking with `message` if `NONE`.
+  ///
+  /// The panic names the caller's location and adds the option type:
+  /// `<message>: called expect() on NONE (Option<i32>)`.
+  ///
+  /// # Example
+  ///
+  /// ```ignis
+  ///
+  /// let port: Option<i32> = Option::NONE;
+  /// // port.expect("missing port");
+  /// // panic at <file>:<line>:<column>: missing port: called expect() on NONE (Option<i32>)
+  /// ```
+  @trackCaller
+  public expect(self, message: str): S {
+    return match (self) {
+      Option::SOME(s) -> s,
+      Option::NONE -> @panic(`${message}: called expect() on NONE (Option<${@typeName<S>()}>)`.toStr()),
     };
   }
 

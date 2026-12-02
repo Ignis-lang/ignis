@@ -213,7 +213,9 @@ export enum Result<T, E> {
   ///
   /// # Panics
   ///
-  /// Panics with `"Result is an error"` if the result is `ERROR`.
+  /// Panics if the result is `ERROR`, naming the caller's location, the error
+  /// value and the result type:
+  /// `called unwrap() on ERROR("bad") (Result<i32, str>)`.
   ///
   /// # Example
   ///
@@ -223,12 +225,38 @@ export enum Result<T, E> {
   /// let val: i32 = x.unwrap();  // 42
   ///
   /// let y: Result<i32, str> = Result::ERROR("bad");
-  /// // y.unwrap();  // PANIC: "Result is an error"
+  /// // y.unwrap();  // panic at <file>:<line>:<column>: called unwrap() on ERROR("bad") (Result<i32, str>)
   /// ```
+  @trackCaller
   public unwrap(self): T {
     return match (self) {
       Result::OK(t) -> t,
-      Result::ERROR(_) -> @panic("Result is an error"),
+      Result::ERROR(e) -> @panic(
+        `called unwrap() on ERROR(${@debugString<E>(&e)}) (Result<${@typeName<T>()}, ${@typeName<E>()}>)`.toStr(),
+      ),
+    };
+  }
+
+  /// Extracts the `OK` value, panicking with `message` if `ERROR`.
+  ///
+  /// The panic names the caller's location and adds the error value and the
+  /// result type: `<message>: called expect() on ERROR("bad") (Result<i32, str>)`.
+  ///
+  /// # Example
+  ///
+  /// ```ignis
+  ///
+  /// let y: Result<i32, str> = Result::ERROR("bad");
+  /// // y.expect("reading the port");
+  /// // panic at <file>:<line>:<column>: reading the port: called expect() on ERROR("bad") (Result<i32, str>)
+  /// ```
+  @trackCaller
+  public expect(self, message: str): T {
+    return match (self) {
+      Result::OK(t) -> t,
+      Result::ERROR(e) -> @panic(
+        `${message}: called expect() on ERROR(${@debugString<E>(&e)}) (Result<${@typeName<T>()}, ${@typeName<E>()}>)`.toStr(),
+      ),
     };
   }
 
@@ -238,7 +266,8 @@ export enum Result<T, E> {
   ///
   /// # Panics
   ///
-  /// Panics with `"Result is an OK"` if the result is `OK`.
+  /// Panics if the result is `OK`, naming the caller's location, the `OK`
+  /// value and the result type: `called unwrapErr() on OK(42) (Result<i32, str>)`.
   ///
   /// # Example
   ///
@@ -248,11 +277,14 @@ export enum Result<T, E> {
   /// let err: str = x.unwrapErr();  // "bad input"
   ///
   /// let y: Result<i32, str> = Result::OK(42);
-  /// // y.unwrapErr();  // PANIC: "Result is an OK"
+  /// // y.unwrapErr();  // panic at <file>:<line>:<column>: called unwrapErr() on OK(42) (Result<i32, str>)
   /// ```
+  @trackCaller
   public unwrapErr(self): E {
     return match (self) {
-      Result::OK(_) -> @panic("Result is an OK"),
+      Result::OK(t) -> @panic(
+        `called unwrapErr() on OK(${@debugString<T>(&t)}) (Result<${@typeName<T>()}, ${@typeName<E>()}>)`.toStr(),
+      ),
       Result::ERROR(e) -> e,
     };
   }
