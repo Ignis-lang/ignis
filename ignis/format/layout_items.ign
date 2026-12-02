@@ -461,11 +461,11 @@ export namespace Format {
     return @eq<str>(&keywordView, &candidateKeywordView) && @eq<str>(&fromView, &candidateFromView);
   }
 
-  /// `String::lines()` appends a spurious trailing empty entry when the text
-  /// ends with '\n', unlike Rust's `str::lines()` (repro
-  /// "string-lines-trailing-newline").
+  /// Splits at every '\n' without dropping a '\r' (`String::lines()` strips
+  /// it), then drops the empty entry after a final '\n', like Rust's
+  /// `str::lines()` except that the empty string is one empty line.
   function splitLines(text: &String): Vector<String> {
-    let mut lines: Vector<String> = text.lines();
+    let mut lines: Vector<String> = text.split('\n');
 
     if (text.length() > 0 && lines.length() > 0) {
       let Option::SOME(lastByte) = text.byteAt(text.length() - 1) else {

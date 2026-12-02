@@ -8,11 +8,11 @@ import Vector from "std::vector";
 import Format from "./api";
 import FormatterConfig from "./config";
 
-/// `String::lines()` appends a spurious trailing empty entry when the text ends
-/// with '\n', unlike Rust's `str::lines()` (repro
-/// "string-lines-trailing-newline").
+/// Splits at every '\n' without dropping a '\r' (`String::lines()` strips it),
+/// then drops the empty entry after a final '\n', like Rust's `str::lines()`
+/// except that the empty string is one empty line.
 function corpusLines(text: &String): Vector<String> {
-  let mut lines: Vector<String> = text.lines();
+  let mut lines: Vector<String> = text.split('\n');
 
   if (text.length() > 0 && lines.length() > 0) {
     let Option::SOME(lastByte) = text.byteAt(text.length() - 1) else {
@@ -377,13 +377,15 @@ function runToleratedShard(label: str, root: str, shardIndex: u64, shardCount: u
 }
 
 /// Counts a file's lines by reading it. Only used by the line-balanced
-/// sharding/guard helpers below, never on the fixed-point hot path.
+/// sharding/guard helpers below, never on the fixed-point hot path. It splits
+/// at every '\n' (a final '\n' counts one more, empty, line) so shard packing
+/// stays as it was before `String::lines()` dropped that line.
 function lineCountOf(path: &String): u64 {
   let Result::OK(source) = Fs::readToString(path.toStr()) else {
     return 0;
   };
 
-  return source.lines().length();
+  return source.split('\n').length();
 }
 
 /// Output of `packFilesByLineCount`: `files` is the (lexically sorted) file

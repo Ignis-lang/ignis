@@ -6,11 +6,11 @@ import CommentPlacement, LineIndex, classifyCommentPlacement, isCommentTrivia fr
 import FormatError from "./error";
 import _ from "./model";
 
-/// `String::lines()` appends a spurious trailing empty entry when the text ends
-/// with '\n', unlike Rust's `str::lines()` (repro
-/// "string-lines-trailing-newline").
+/// Splits at every '\n' without dropping a '\r' (`String::lines()` strips it),
+/// then drops the empty entry after a final '\n', like Rust's `str::lines()`
+/// except that the empty string is one empty line.
 function safetyLines(text: &String): Vector<String> {
-  let mut lines: Vector<String> = text.lines();
+  let mut lines: Vector<String> = text.split('\n');
 
   if (text.length() > 0 && lines.length() > 0) {
     let Option::SOME(lastByte) = text.byteAt(text.length() - 1) else {

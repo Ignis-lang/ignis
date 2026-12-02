@@ -69,12 +69,11 @@ function containsNewlineByte(text: &String): boolean {
   return false;
 }
 
-/// `String::lines()` appends a spurious trailing empty entry when the string
-/// ends with '\n', unlike Rust's `str::lines()`; see model.ign's
-/// `rustStyleLines` for the same workaround (repro
-/// "string-lines-trailing-newline").
+/// Splits at every '\n' without dropping a '\r' (`String::lines()` strips it),
+/// then drops the empty entry after a final '\n', like Rust's `str::lines()`
+/// except that the empty string is one empty line.
 function rustStyleLines(text: &String): Vector<String> {
-  let mut lines: Vector<String> = text.lines();
+  let mut lines: Vector<String> = text.split('\n');
 
   if (text.length() > 0 && lines.length() > 0) {
     let Option::SOME(lastByte) = text.byteAt(text.length() - 1) else {

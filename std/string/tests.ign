@@ -1203,3 +1203,66 @@ function findByteStillReturnsByteOffsets(): void {
   return b == '/' as u8;
 })) { Option::SOME(value) -> value, Option::NONE -> 99 }, 3);
 }
+
+/// Asserts the line count and the lines joined with `|`, so each case is one literal.
+function expectLines(text: str, count: u64, joined: str): void {
+  let lines: Vector<String> = String::create(text).lines();
+  let mut actual: String = String::create("");
+  let mut index: u64 = 0;
+
+  while (index < lines.length()) {
+    if (index > 0) {
+      actual.pushChar('|');
+    }
+
+    match (lines.get(index)) {
+      Option::SOME(value) -> actual.pushStr(value.toStr()),
+      Option::NONE -> Test::fail(),
+    };
+    index += 1;
+  }
+
+  Test::assertEq<u64>(lines.length(), count);
+  Test::assertEq<str>(actual.toStr(), joined);
+}
+
+@test
+function linesDropsTheEmptyLineAfterAFinalNewline(): void {
+  expectLines("a\nb\n", 2, "a|b");
+}
+
+@test
+function linesStripsACarriageReturnBeforeEachNewline(): void {
+  expectLines("a\r\nb", 2, "a|b");
+  expectLines("a\r\nb\r\n", 2, "a|b");
+}
+
+@test
+function linesKeepsEmptyLinesInTheMiddle(): void {
+  expectLines("a\n\nb", 3, "a||b");
+  expectLines("a\r\n\r\nb", 3, "a||b");
+}
+
+@test
+function linesOfTheEmptyStringIsEmpty(): void {
+  expectLines("", 0, "");
+}
+
+@test
+function linesOfASingleNewlineIsOneEmptyLine(): void {
+  expectLines("\n", 1, "");
+  expectLines("\r\n", 1, "");
+}
+
+@test
+function linesOfTextWithoutNewlineIsOneLine(): void {
+  expectLines("a", 1, "a");
+}
+
+@test
+function linesKeepsALoneCarriageReturn(): void {
+  expectLines("a\rb", 1, "a\rb");
+  expectLines("a\r", 1, "a\r");
+  expectLines("\r", 1, "\r");
+  expectLines("a\r\r\n", 1, "a\r");
+}

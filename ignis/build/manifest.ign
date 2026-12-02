@@ -626,7 +626,9 @@ export function checkUnknownManifestKeys(
   manifestPath: &Path::PathBuf
 ): DiagnosticBag {
   let mut warnings: DiagnosticBag = DiagnosticBag::init();
-  let lines: Vector<String> = source.lines();
+
+  // Not `lines()`: it strips a `\r`, and the offsets below count every byte of the text.
+  let lines: Vector<String> = source.split('\n');
   let mut currentSection: String = String::new();
   let mut lineOffset: u64 = 0;
 
@@ -718,7 +720,8 @@ export function parseManifestHeaders(
   source: &String,
   manifestPath: &Path::PathBuf
 ): Result<Vector<StdManifestHeader>, DiagnosticBag> {
-  let lines: Vector<String> = source.lines();
+  // Not `lines()`: it strips a `\r`, and the offsets below count every byte of the text.
+  let lines: Vector<String> = source.split('\n');
   let mut headers: Vector<StdManifestHeader> = Vector::new<StdManifestHeader>();
   let mut inLinkingModule: boolean = false;
   let mut sectionNames: Vector<String> = Vector::new<String>();
@@ -815,7 +818,8 @@ export namespace Manifest {
       return Result::ERROR(BuildDiagnostics::stdManifestMissing(sourceMap, manifestPath, Option::NONE));
     };
 
-    let lines: Vector<String> = source.lines();
+    // Not `lines()`: it strips a `\r`, and the offsets below count every byte of the text.
+    let lines: Vector<String> = source.split('\n');
     let mut currentSection: String = String::new();
     let mut lineOffset: u64 = 0;
 

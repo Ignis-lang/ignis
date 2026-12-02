@@ -1008,7 +1008,20 @@ export record String {
     return self.substringBytes(start, end);
   }
 
-  /// Splits the string into owned lines without the trailing `\n` byte.
+  /// Splits the string into owned lines.
+  ///
+  /// A line ends at `\n`, and a `\r` right before that `\n` is not part of the
+  /// line, so `"a\r\nb"` has the lines `a` and `b`. Text after the last `\n`
+  /// is a line only when it is not empty: the empty line after a final `\n` is
+  /// dropped, while empty lines elsewhere stay.
+  ///
+  /// - `""` has no lines.
+  /// - `"\n"` has one empty line.
+  /// - `"a"` has the line `a`.
+  /// - `"a\nb\n"` and `"a\r\nb"` have the lines `a` and `b`.
+  /// - `"a\n\nb"` has the lines `a`, an empty line and `b`.
+  /// - A `\r` that is not followed by `\n` stays in its line: `"a\r"` has the
+  ///   line `a\r`.
   public lines(&self): Vector<String> {
     let mut lines: Vector<String> = Vector::new<String>();
     let mut lineStart: u64 = 0;
@@ -1016,14 +1029,20 @@ export record String {
 
     while (index < self.length()) {
       if (let Option::SOME(current) = self.charAt(index) && current == '\n') {
-        lines.push(self.substringBytes(lineStart, index));
+        let mut lineEnd: u64 = index;
+
+        if (lineEnd > lineStart && let Option::SOME(previous) = self.charAt(lineEnd - 1) && previous == '\r') {
+          lineEnd -= 1;
+        }
+
+        lines.push(self.substringBytes(lineStart, lineEnd));
         lineStart = index + 1;
       }
 
       index += 1;
     }
 
-    if (lineStart <= self.length()) {
+    if (lineStart < self.length()) {
       lines.push(self.substringBytes(lineStart, self.length()));
     }
 
