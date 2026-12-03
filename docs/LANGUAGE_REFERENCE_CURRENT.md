@@ -780,6 +780,8 @@ function main(): i32 {
 }
 ```
 
+A plain extension takes its receiver by value, so the receiver may be a temporary, the result of a call or an expression: `word.length().toString()` and `(x + 1).doubled()` evaluate the receiver once and pass it on, and a temporary with a destructor is dropped once at the end of the full statement. A `mut` extension needs a place it can mutate, so `(x + 1).bump()` is an error (A0139). A literal receiver (`21.doubled()`) is an error for both forms.
+
 ## 5. Closures
 
 Closures are anonymous functions that can capture variables from their enclosing scope.
@@ -1503,6 +1505,39 @@ Assignment: `= += -= *= /= %= &= |= ^= <<= >>= ~=`
 A compound assignment `a op= b` assigns `a op b`. `a ~= b` assigns `a & ~b`: it clears in `a` the bits set in `b` (`flags ~= MASK`). The bitwise forms (`&= |= ^= <<= >>= ~=`) take integers only, like the binary operators they stand for.
 
 `%` on `f32` and `f64` is the truncated remainder, C's `fmod`: the result has the sign of the left operand (`-7.5 % 2.0` is `-1.5`). A hosted build links `libm` for it; a freestanding build that uses it has to provide `fmod` (and `fmodf` for `f32`).
+
+**Reading through a reference.** An operand of type `&T` or `&mut T` where `T` is a number, `boolean` or `char` reads as the `T` it refers to when the operator needs a value and the other operand is not a reference: the operands of arithmetic, comparison, equality and the logical operators, and the operand of unary `-`, `!` and `~`. `count > 0`, `0 < count`, `count + 1`, `-count` and `!flag` mean `*count > 0`, `0 < *count`, `*count + 1`, `-*count` and `!*flag`. An unsuffixed literal on the other side adopts the referent's type. The read does not apply where the reference itself is wanted (passing `count` to a `&mut i32` parameter keeps passing the reference), between two references (`a == b` over two `&i32` is still A0019), or for a referent that is not a scalar (a `&Record` is not read as the record, since that would copy or move it).
+
+```ignis
+function countdown(count: &mut i32): i32 {
+  let mut steps: i32 = 0;
+
+  while (count > 0) {
+    count -= 1;
+    steps += 1;
+  }
+
+  return steps;
+}
+```
+
+**Equality on a bounded type parameter.** `==` and `!=` on two values of a type parameter `T: Eq` mean `@eq<T>(&a, &b)` and its negation: neither operand is moved, and after monomorphization the comparison uses the same strategy `@eq<T>` uses for the concrete type (primitives, `str`, `String`, records and enums that implement `Eq`). Without the `Eq` bound the comparison is still A0019.
+
+```ignis
+function indexOf<T: Eq>(items: T[], value: T): i64 {
+  let mut index: u64 = 0;
+
+  while (index < items.length()) {
+    if (items[index] == value) {
+      return index as i64;
+    }
+
+    index += 1;
+  }
+
+  return -1;
+}
+```
 
 Range: `..` `..=` (see [Section 9.14](#914-ranges))
 

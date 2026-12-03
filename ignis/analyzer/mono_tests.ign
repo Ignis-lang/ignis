@@ -102,6 +102,18 @@ function monoResolvesBuiltinEqToRecordMethod(): void {
 }
 
 @test
+function monoResolvesEqualityOnAnEqBoundedTypeParam(): void {
+  let rendered: String = monoRender(
+    "trait Eq {\n  equals(&self, other: &Self): boolean;\n}\n\n@implements(Eq)\n@implements(Copy)\nrecord Point {\n  public x: i32;\n\n  public equals(&self, other: &Point): boolean {\n    return self.x == other.x;\n  }\n}\n\nfunction same<T: Eq>(a: T, b: T): boolean {\n  return a == b;\n}\n\nfunction main(): i32 {\n  if (same<i32>(1, 1) && same<Point>(Point { x: 1 }, Point { x: 1 })) {\n    return 0;\n  }\n\n  return 1;\n}\n",
+  );
+
+  Test::assert(monoContains(&rendered, "BuiltinEq"));
+  Test::assert(monoContains(&rendered, "method("));
+  Test::assert(monoContains(&rendered, "primitive"));
+  Test::assert(!monoContains(&rendered, "pending"));
+}
+
+@test
 function monoLeavesBuiltinEqPendingWithoutEqualsMethod(): void {
   let rendered: String = monoRender(
     "@implements(Copy)\nrecord Plain {\n  public x: i32;\n}\n\nfunction samePlain(a: Plain, b: Plain): boolean {\n  return @eq<Plain>(&a, &b);\n}\n\nfunction main(): i32 {\n  return samePlain(Plain { x: 1 }, Plain { x: 2 }) ? 1 : 0;\n}\n",

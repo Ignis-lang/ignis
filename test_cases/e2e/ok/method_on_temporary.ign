@@ -1,0 +1,59 @@
+// e2e: std
+// An extension method called on a temporary (the result of a call or an
+// expression) works as on a local: the temporary is materialized, passed to
+// the method and dropped at the end of the full expression.
+import Io from "std::io";
+
+@extension(i32)
+function doubled(value: i32): i32 {
+  return value * 2;
+}
+
+@implements(Drop)
+record Tracked {
+  public id: i32;
+
+  size(&self): u64 {
+    return self.id as u64;
+  }
+
+  drop(&mut self): void {
+    Io::println(`drop ${self.id}`.toStr());
+  }
+}
+
+function makeTracked(id: i32): Tracked {
+  return Tracked { id: id };
+}
+
+function describe(count: u64): String {
+  return count.toString();
+}
+
+function main(): i32 {
+  let word: String = String::create("alpha-long-string");
+
+  // The user's case: a method on the result of a call.
+  let text: String = word.length().toString();
+  Io::println(text.toStr());
+
+  // The result of another method call, chained twice.
+  Io::println(word.length().toString().length().toString().toStr());
+
+  // An arithmetic expression as receiver, and the same through a function.
+  let x: i32 = 5;
+  Io::println((x + 1).doubled().toString().toStr());
+  Io::println(describe(word.length()).toStr());
+
+  // A temporary String receiver of a record method keeps working.
+  Io::println(String::create("temporary-string").length().toString().toStr());
+
+  // A temporary used as an argument of the outer call.
+  Io::println(`${word.length().toString().toStr()}!`.toStr());
+
+  // A temporary with a destructor is dropped once, after the full expression.
+  Io::println(`size ${makeTracked(7).size().toString().toStr()}`.toStr());
+  Io::println("after");
+
+  return 0;
+}

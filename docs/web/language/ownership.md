@@ -119,6 +119,13 @@ A temporary never dies mid-statement, so passing `make().toStr()` as an argument
 a template literal is fine. Keeping a view of a temporary past its statement is rejected (A0202,
 see Views below).
 
+### Temporaries as receivers
+
+A call or expression result that is not bound to a name is a temporary. It can be the receiver
+of a method, and of an extension method: `word.length().toString()` evaluates `word.length()`
+once, passes it to `toString` and, when the temporary owns something, drops it at the end of the
+full statement. A `mut` extension needs a place to mutate, so it rejects a temporary (A0139).
+
 ## Borrowing
 
 References follow exclusivity:

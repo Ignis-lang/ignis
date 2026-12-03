@@ -59,11 +59,29 @@ a function, a method, a record or an enum:
 - A type parameter satisfies a bound only when it declares the same bound itself.
 - `Eq` and `Hash` are satisfied by the integer primitives, `boolean`, `char` and `str`, and `Copy`
   by every Copy type, since primitives have no declaration to write `@implements` on.
+- A value of a type parameter bounded by `Eq` supports `==` and `!=`, which mean `@eq<T>(&a, &b)`
+  and its negation. Without the bound they are an error (A0019).
 - `Send` and `Sync` are judged from the type's structure, or taken from an `@implements(Send)` /
   `@implements(Sync)` declaration. A closure bound to a `Send` or `Sync` parameter is judged by
   what it captures (A0252); any other function value is rejected (A0253).
 
 A type argument that misses a bound is an error (A0247).
+
+```ignis
+function indexOf<T: Eq>(items: T[], value: T): i64 {
+    let mut index: u64 = 0;
+
+    while (index < items.length()) {
+        if (items[index] == value) {
+            return index as i64;
+        }
+
+        index += 1;
+    }
+
+    return -1;
+}
+```
 
 ## Instantiating a generic type
 

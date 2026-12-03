@@ -16073,12 +16073,29 @@ function typecheckRejectsExtensionMethodOnALiteral(): void {
   );
 }
 
-/// Scenario: the same call on the result of an expression, which lives only
-/// for the duration of the call.
+/// Scenario: the same call on the result of an expression. A plain extension
+/// takes its receiver by value, so the temporary is a valid receiver.
 @test
-function typecheckRejectsExtensionMethodOnATemporary(): void {
+function typecheckAcceptsExtensionMethodOnATemporary(): void {
   let parsed: ParseOutput = typecheckParseSource(
-    "@extension(i32)\nfunction doubled(value: i32): i32 {\n  return value * 2;\n}\n\nfunction main(): i32 {\n  let x: i32 = 5;\n  return (x + 1).doubled();\n}\n",
+    "@extension(i32)\nfunction doubled(value: i32): i32 {\n  return value * 2;\n}\n\n@extension(u64)\nfunction label(value: u64): i32 {\n  return 1;\n}\n\nfunction length(): u64 {\n  return 3;\n}\n\nfunction main(): i32 {\n  let x: i32 = 5;\n  let tag: i32 = length().label();\n  return (x + 1).doubled() + tag;\n}\n",
+  );
+
+  let mut defStore: Analyzer::DefinitionStore = Analyzer::DefinitionStore::init();
+  let mut typeStore: Analyzer::TypeStore = Analyzer::TypeStore::init();
+  let mut symbols: Analyzer::SymbolTable = Analyzer::SymbolTable::init();
+
+  let output: Analyzer::AnalyzerOutput = typecheckAnalyzeModule(&mut defStore, &mut typeStore, &mut symbols, &parsed.module);
+
+  Test::assertEq<u64>(typecheckCountErrors(&output.diagnostics), 0);
+}
+
+/// Scenario: a `mut` extension on a temporary. It needs a place to mutate,
+/// which the result of an expression is not.
+@test
+function typecheckRejectsMutatingExtensionMethodOnATemporary(): void {
+  let parsed: ParseOutput = typecheckParseSource(
+    "@extension(i32, mut)\nfunction increment(value: i32): i32 {\n  return value + 1;\n}\n\nfunction main(): i32 {\n  let x: i32 = 5;\n  return (x + 1).increment();\n}\n",
   );
 
   let mut defStore: Analyzer::DefinitionStore = Analyzer::DefinitionStore::init();
@@ -16090,7 +16107,7 @@ function typecheckRejectsExtensionMethodOnATemporary(): void {
   assertContainsDiagnostic(
     &output,
     DiagnosticCode::EXTENSION_METHOD_ON_TEMPORARY,
-    "cannot call extension method 'doubled' on a temporary i32; assign to a variable first",
+    "cannot call mutating extension method 'increment' on a temporary i32; assign to a mutable variable first",
   );
 }
 
@@ -16536,4 +16553,129 @@ function typecheckGenericAliasKeepsTheTargetBounds(): void {
   };
 
   Test::assertEq<str>(diagnostic.code, DiagnosticCode::GENERIC_BOUND_NOT_SATISFIED);
+}
+
+function typecheckEqBoundSource(body: str): String {
+  return String::create("trait Eq {\n  equals(&self, other: &Self): boolean;\n}\n\n").concat(body);
+}
+
+function typecheckEqBoundOutput(body: str): Analyzer::AnalyzerOutput {
+  let source: String = typecheckEqBoundSource(body);
+  let parsed: ParseOutput = typecheckParseSource(source.toStr());
+
+  let mut defStore: Analyzer::DefinitionStore = Analyzer::DefinitionStore::init();
+  let mut typeStore: Analyzer::TypeStore = Analyzer::TypeStore::init();
+  let mut symbols: Analyzer::SymbolTable = Analyzer::SymbolTable::init();
+
+  return typecheckAnalyzeModule(&mut defStore, &mut typeStore, &mut symbols, &parsed.module);
+}
+
+/// Scenario: `==` and `!=` on values of a type parameter bounded by `Eq` are
+/// boolean comparisons, like `@eq<T>` and its negation.
+@test
+function typecheckAcceptsEqualityOnAnEqBoundedTypeParam(): void {
+  let output: Analyzer::AnalyzerOutput = typecheckEqBoundOutput(
+    "function same<T: Eq>(left: T, right: T): boolean {\n  return left == right;\n}\n\nfunction differ<T: Eq>(left: T, right: T): boolean {\n  return left != right;\n}\n",
+  );
+
+  Test::assertEq<u64>(typecheckCountErrors(&output.diagnostics), 0);
+}
+
+/// Scenario: the same comparison without the bound keeps A0019.
+@test
+function typecheckRejectsEqualityOnAnUnboundedTypeParam(): void {
+  let output: Analyzer::AnalyzerOutput = typecheckEqBoundOutput(
+    "function same<T>(left: T, right: T): boolean {\n  return left == right;\n}\n",
+  );
+
+  assertSingleDiagnostic(&output, DiagnosticCode::INVALID_BINARY_OPERAND_TYPE, "Binary operator '==' cannot be applied to types 'T' and 'T'");
+}
+
+/// Scenario: a bound other than `Eq` does not grant equality.
+@test
+function typecheckRejectsEqualityOnATypeParamWithAnotherBound(): void {
+  let output: Analyzer::AnalyzerOutput = typecheckEqBoundOutput(
+    "trait Weigh {\n  weigh(&self): i32;\n}\n\nfunction same<T: Weigh>(left: T, right: T): boolean {\n  return left != right;\n}\n",
+  );
+
+  assertSingleDiagnostic(&output, DiagnosticCode::INVALID_BINARY_OPERAND_TYPE, "Binary operator '!=' cannot be applied to types 'T' and 'T'");
+}
+
+/// Scenario: the bound only covers two operands of the parameter's own type.
+@test
+function typecheckRejectsEqualityBetweenATypeParamAndAConcreteType(): void {
+  let output: Analyzer::AnalyzerOutput = typecheckEqBoundOutput(
+    "function same<T: Eq>(left: T, right: i32): boolean {\n  return left == right;\n}\n",
+  );
+
+  assertSingleDiagnosticCode(&output, DiagnosticCode::TYPE_MISMATCH);
+}
+
+/// Scenario (previous behavior): equality on concrete primitives is untouched.
+@test
+function typecheckKeepsEqualityOnPrimitives(): void {
+  let output: Analyzer::AnalyzerOutput = typecheckEqBoundOutput(
+    "function same(left: i32, right: i32): boolean {\n  return left == right && left != 0;\n}\n",
+  );
+
+  Test::assertEq<u64>(typecheckCountErrors(&output.diagnostics), 0);
+}
+
+function typecheckReferenceReadOutput(body: str): Analyzer::AnalyzerOutput {
+  let parsed: ParseOutput = typecheckParseSource(body);
+
+  let mut defStore: Analyzer::DefinitionStore = Analyzer::DefinitionStore::init();
+  let mut typeStore: Analyzer::TypeStore = Analyzer::TypeStore::init();
+  let mut symbols: Analyzer::SymbolTable = Analyzer::SymbolTable::init();
+
+  return typecheckAnalyzeModule(&mut defStore, &mut typeStore, &mut symbols, &parsed.module);
+}
+
+/// Scenario: a reference to a scalar reads as the scalar in comparisons,
+/// arithmetic, equality, logical operands and unary `-` and `!`.
+@test
+function typecheckReadsAReferenceToAScalarInOperators(): void {
+  let output: Analyzer::AnalyzerOutput = typecheckReferenceReadOutput(
+    "function probe(count: &mut i32, size: &u64, ratio: &f64, flag: &boolean, letter: &char): boolean {\n  let a: boolean = count > 0;\n  let b: boolean = 0 < count;\n  let c: boolean = count == 3 && count != 4;\n  let d: i32 = count + 1;\n  let e: i32 = 10 - count;\n  let f: i32 = -count;\n  let g: boolean = size >= 2;\n  let h: f64 = ratio * 2.0;\n  let i: boolean = !flag;\n  let j: boolean = flag && true;\n  let k: boolean = letter == 'a';\n  return a && b && c && g && i && j && k;\n}\n",
+  );
+
+  Test::assertEq<u64>(typecheckCountErrors(&output.diagnostics), 0);
+}
+
+/// Scenario: the read does not apply when the reference itself is wanted:
+/// passing it on, and two references side by side.
+@test
+function typecheckKeepsReferencesAsWrittenWhereAReferenceIsExpected(): void {
+  let output: Analyzer::AnalyzerOutput = typecheckReferenceReadOutput(
+    "function take(count: &mut i32): i32 {\n  return 0;\n}\n\nfunction probe(count: &mut i32): i32 {\n  return take(count);\n}\n",
+  );
+
+  Test::assertEq<u64>(typecheckCountErrors(&output.diagnostics), 0);
+
+  let twoReferences: Analyzer::AnalyzerOutput = typecheckReferenceReadOutput(
+    "function probe(left: &i32, right: &i32): boolean {\n  return left == right;\n}\n",
+  );
+
+  assertSingleDiagnostic(&twoReferences, DiagnosticCode::INVALID_BINARY_OPERAND_TYPE, "Binary operator '==' cannot be applied to types '&i32' and '&i32'");
+}
+
+/// Scenario: only scalars are read through a reference; a record would be
+/// copied or moved out.
+@test
+function typecheckDoesNotReadARecordThroughItsReference(): void {
+  let output: Analyzer::AnalyzerOutput = typecheckReferenceReadOutput(
+    "record Pair {\n  public left: i32;\n}\n\nfunction probe(reference: &Pair, other: Pair): boolean {\n  return reference == other;\n}\n",
+  );
+
+  assertSingleDiagnosticCode(&output, DiagnosticCode::TYPE_MISMATCH);
+}
+
+/// Scenario: after the read the operands still have to agree.
+@test
+function typecheckReportsTheReadTypeOfAMismatchedReferenceOperand(): void {
+  let output: Analyzer::AnalyzerOutput = typecheckReferenceReadOutput(
+    "function probe(reference: &i32): boolean {\n  return reference == 'a';\n}\n",
+  );
+
+  assertSingleDiagnosticCode(&output, DiagnosticCode::TYPE_MISMATCH);
 }

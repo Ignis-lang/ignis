@@ -61,7 +61,31 @@ why interpolating a variable does not move it.
 `==` and `!=` apply to numbers, `boolean`, `char`, atoms, pointers, payload-free enums of the same
 enum, and `str`. Two `str` values compare by content: the bytes up to the first NUL, not their
 addresses. Other types, including `String` and records, have no `==`; compare them with a method
-such as `equals`.
+such as `equals`. The exception is a type parameter bounded by `Eq` (`T: Eq`), whose values
+compare with `==` and `!=` as `@eq<T>(&a, &b)` does.
+
+### Reading through a reference
+
+A `&T` or `&mut T` over a number, `boolean` or `char` reads as the value it refers to in
+arithmetic, comparison, equality and logical operands and under unary `-`, `!` and `~`, as long
+as the other operand is not a reference:
+
+```ignis
+function countdown(count: &mut i32): i32 {
+    let mut steps: i32 = 0;
+
+    while (count > 0) {
+        count -= 1;
+        steps += 1;
+    }
+
+    return steps;
+}
+```
+
+The reference itself is still what you get where a reference is expected (passing `count` on to
+a `&mut i32` parameter), two references are not compared by what they refer to, and a reference
+to a record is not read as the record.
 
 ## Casts
 

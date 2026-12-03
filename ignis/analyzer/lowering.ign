@@ -410,6 +410,104 @@ export namespace Lowering {
     return Option::SOME(reference.referent);
   }
 
+  /// A dereference of the reference `operand`, reading a value of `valueType`.
+  function dereferenceNode(
+    hir: &mut Hir::HirStore,
+    operand: Hir::HirId,
+    valueType: Analyzer::TypeId,
+    span: SourceSpan,
+  ): Hir::HirId {
+    let mut hirRef: &mut Hir::HirStore = hir;
+
+    return hirRef.alloc(Hir::HirNode {
+      kind: Hir::HirKind::Dereference(operand),
+      span: span,
+      typeId: valueType,
+    });
+  }
+
+  /// Whether `typeId` is a type parameter, looking through aliases.
+  function isTypeParamType(
+    defStore: &mut Analyzer::DefinitionStore,
+    typeStore: &mut Analyzer::TypeStore,
+    typeId: Analyzer::TypeId,
+  ): boolean {
+    let resolved: Analyzer::Typecheck::AliasResolutionResult = Analyzer::Typecheck::resolveAliasChainChecked(defStore, typeStore, typeId);
+
+    if (resolved.cycleAlias.isSome()) {
+      return false;
+    }
+
+    return match (typeStore.get(resolved.typeId)) {
+      Option::SOME(Analyzer::Type::Param(_)) -> true,
+      _ -> false,
+    };
+  }
+
+  /// `left == right` / `left != right` on a value of a type parameter bounded
+  /// by `Eq`: the `@eq<T>(&left, &right)` node, negated for `!=`. Both
+  /// operands are borrowed, so comparing never moves them; a temporary operand
+  /// is materialized like the receiver of a method call.
+  function lowerTypeParamEquality(
+    defStore: &mut Analyzer::DefinitionStore,
+    typeStore: &mut Analyzer::TypeStore,
+    symbols: &mut Analyzer::SymbolTable,
+    module: &Ast::Module,
+    output: &Analyzer::AnalyzerOutput,
+    locals: &mut Lowering::LocalMap,
+    hir: &mut Hir::HirStore,
+    binaryExpr: &Ast::Expression::Binary,
+    valueType: Analyzer::TypeId,
+  ): Hir::HirId {
+    let left: Hir::HirId = Lowering::lowerExpr(defStore, typeStore, symbols, module, output, locals, hir, binaryExpr.left);
+    let right: Hir::HirId = Lowering::lowerExpr(defStore, typeStore, symbols, module, output, locals, hir, binaryExpr.right);
+
+    let mut typeStoreRef: &mut Analyzer::TypeStore = typeStore;
+    let referenceType: Analyzer::TypeId = typeStoreRef.reference(valueType);
+    let booleanType: Analyzer::TypeId = Lowering::booleanType(typeStore);
+
+    let mut hirRef: &mut Hir::HirStore = hir;
+    let leftReference: Hir::HirId = hirRef.alloc(Hir::HirNode {
+      kind: Hir::HirKind::Reference(Hir::HirReference {
+        expression: left,
+        mutable: false,
+      }),
+      span: binaryExpr.span,
+      typeId: referenceType,
+    });
+    let rightReference: Hir::HirId = hirRef.alloc(Hir::HirNode {
+      kind: Hir::HirKind::Reference(Hir::HirReference {
+        expression: right,
+        mutable: false,
+      }),
+      span: binaryExpr.span,
+      typeId: referenceType,
+    });
+    let equality: Hir::HirId = hirRef.alloc(Hir::HirNode {
+      kind: Hir::HirKind::BuiltinEq(Hir::HirBuiltinEq {
+        ty: valueType,
+        left: leftReference,
+        right: rightReference,
+        kind: Hir::BuiltinEqKind::Pending,
+      }),
+      span: binaryExpr.span,
+      typeId: booleanType,
+    });
+
+    if (binaryExpr.operator == Ast::Expression::BinaryOperator::Equal) {
+      return equality;
+    }
+
+    return hirRef.alloc(Hir::HirNode {
+      kind: Hir::HirKind::Unary(Hir::HirUnary {
+        operation: Hir::UnaryOperation::Not,
+        operand: equality,
+      }),
+      span: binaryExpr.span,
+      typeId: booleanType,
+    });
+  }
+
   /// Whether an assignment target names a variable directly: a bare name, a
   /// path, or either of those inside parentheses.
   function isNamedAssignmentTarget(module: &Ast::Module, exprId: Ast::ExpressionId): boolean {
@@ -1319,9 +1417,29 @@ export namespace Lowering {
         return Lowering::lowerCall(defStore, typeStore, symbols, module, output, locals, hir, exprId, &call);
       },
       Ast::Expression::Node::Binary(binaryExpr) -> {
-        let left: Hir::HirId = Lowering::lowerExpr(defStore, typeStore, symbols, module, output, locals, hir, binaryExpr.left);
-        let right: Hir::HirId = Lowering::lowerExpr(defStore, typeStore, symbols, module, output, locals, hir, binaryExpr.right);
+        if (binaryExpr.operator == Ast::Expression::BinaryOperator::Equal || binaryExpr.operator == Ast::Expression::BinaryOperator::NotEqual) {
+          let operandType: Analyzer::TypeId = Lowering::exprTypeOrVoid(typeStore, &output.typecheck, binaryExpr.left);
+
+          if (Lowering::isTypeParamType(defStore, typeStore, operandType)) {
+            return Lowering::lowerTypeParamEquality(defStore, typeStore, symbols, module, output, locals, hir, &binaryExpr, operandType);
+          }
+        }
+
+        let writtenLeftType: Analyzer::TypeId = Lowering::exprTypeOrVoid(typeStore, &output.typecheck, binaryExpr.left);
+        let writtenRightType: Analyzer::TypeId = Lowering::exprTypeOrVoid(typeStore, &output.typecheck, binaryExpr.right);
+        let mut left: Hir::HirId = Lowering::lowerExpr(defStore, typeStore, symbols, module, output, locals, hir, binaryExpr.left);
+        let mut right: Hir::HirId = Lowering::lowerExpr(defStore, typeStore, symbols, module, output, locals, hir, binaryExpr.right);
         let binaryType: Analyzer::TypeId = Lowering::exprTypeOrVoid(typeStore, &output.typecheck, exprId);
+
+        // An operand that is a reference to a scalar was typechecked as the
+        // scalar: read it through a dereference.
+        if (let Option::SOME(leftValueType) = Analyzer::Typecheck::autoDereferencedOperandType(defStore, typeStore, writtenLeftType, writtenRightType)) {
+          left = Lowering::dereferenceNode(hir, left, leftValueType, binaryExpr.span);
+        }
+
+        if (let Option::SOME(rightValueType) = Analyzer::Typecheck::autoDereferencedOperandType(defStore, typeStore, writtenRightType, writtenLeftType)) {
+          right = Lowering::dereferenceNode(hir, right, rightValueType, binaryExpr.span);
+        }
 
         let mut hirRef: &mut Hir::HirStore = hir;
         return hirRef.alloc(Hir::HirNode {
@@ -1363,8 +1481,16 @@ export namespace Lowering {
           @panic("lowering: unary operator has no HIR operation");
         };
 
-        let operand: Hir::HirId = Lowering::lowerExpr(defStore, typeStore, symbols, module, output, locals, hir, unary.operand);
+        let mut operand: Hir::HirId = Lowering::lowerExpr(defStore, typeStore, symbols, module, output, locals, hir, unary.operand);
         let unaryType: Analyzer::TypeId = Lowering::exprTypeOrVoid(typeStore, &output.typecheck, exprId);
+
+        // An operand that is a reference to a scalar was typechecked as the
+        // scalar: read it through a dereference.
+        let writtenOperandType: Analyzer::TypeId = Lowering::exprTypeOrVoid(typeStore, &output.typecheck, unary.operand);
+
+        if (let Option::SOME(operandValueType) = Analyzer::Typecheck::scalarReferenceReferent(defStore, typeStore, writtenOperandType)) {
+          operand = Lowering::dereferenceNode(hir, operand, operandValueType, unary.span);
+        }
 
         let mut hirRef: &mut Hir::HirStore = hir;
         return hirRef.alloc(Hir::HirNode {

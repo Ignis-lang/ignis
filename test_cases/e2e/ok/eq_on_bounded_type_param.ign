@@ -1,0 +1,143 @@
+// e2e: std
+// `==` and `!=` on values of a type parameter bounded by `Eq` mean
+// `@eq<T>(&left, &right)` and its negation, for every type that implements Eq.
+import Eq from "std::hash";
+
+@implements(Eq)
+record Point {
+  public x: i32;
+  public y: i32;
+
+  equals(&self, other: &Point): boolean {
+    return self.x == other.x && self.y == other.y;
+  }
+}
+
+function same<T: Eq>(left: T, right: T): boolean {
+  return left == right;
+}
+
+function differ<T: Eq>(left: T, right: T): boolean {
+  return left != right;
+}
+
+function identity<T>(value: T): T {
+  return value;
+}
+
+function sameThroughCalls<T: Eq>(left: T, right: T): boolean {
+  return identity<T>(left) == identity<T>(right);
+}
+
+function indexOf<T: Eq>(items: T[], value: T): i64 {
+  let mut index: u64 = 0;
+
+  while (index < items.length()) {
+    if (items[index] == value) {
+      return index as i64;
+    }
+
+    index += 1;
+  }
+
+  return -1;
+}
+
+record Bag<T: Eq> {
+  public items: Vector<T>;
+
+  countOf(&self, value: T): u64 {
+    let mut found: u64 = 0;
+    let mut index: u64 = 0;
+
+    while (index < self.items.length()) {
+      if (let Option::SOME(item) = self.items.get(index)) {
+        if (*item == value) {
+          found += 1;
+        }
+      }
+
+      index += 1;
+    }
+
+    return found;
+  }
+}
+
+extension<T: Eq> T[] {
+  firstIndexOf(&self, value: T): i64 {
+    let items: T[] = *self;
+    let mut index: u64 = 0;
+
+    while (index < items.length()) {
+      if (items[index] == value) {
+        return index as i64;
+      }
+
+      index += 1;
+    }
+
+    return -1;
+  }
+}
+
+function main(): i32 {
+  if (!same<i32>(4, 4) || same<i32>(4, 5) || !differ<i32>(4, 5) || differ<i32>(4, 4)) {
+    return 1;
+  }
+
+  if (!same<u8>(200, 200) || !same<boolean>(true, true) || same<boolean>(true, false)) {
+    return 2;
+  }
+
+  if (!same<char>('ñ', 'ñ') || !differ<char>('ñ', 'n')) {
+    return 3;
+  }
+
+  if (!same<str>("same", "same") || !differ<str>("same", "other")) {
+    return 4;
+  }
+
+  if (!same<Point>(Point { x: 1, y: 2 }, Point { x: 1, y: 2 }) || !differ<Point>(Point { x: 1, y: 2 }, Point { x: 1, y: 3 })) {
+    return 5;
+  }
+
+  if (!same<String>(String::create("alpha-long-string"), String::create("alpha-long-string"))) {
+    return 6;
+  }
+
+  if (!differ<String>(String::create("alpha-long-string"), String::create("beta-long-string"))) {
+    return 7;
+  }
+
+  if (!sameThroughCalls<String>(String::create("gamma-long-string"), String::create("gamma-long-string"))) {
+    return 8;
+  }
+
+  let colors: char[6] = ['r', 'o', 'y', 'g', 'b', 'v'];
+
+  if (indexOf<char>(colors, 'g') != 3 || indexOf<char>(colors, 'x') != -1) {
+    return 9;
+  }
+
+  let words: str[3] = ["red", "green", "blue"];
+
+  if (indexOf<str>(words, "blue") != 2) {
+    return 10;
+  }
+
+  let mut bag: Bag<String> = Bag<String> { items: Vector::new<String>() };
+  bag.items.push(String::create("one-long-string"));
+  bag.items.push(String::create("two-long-string"));
+  bag.items.push(String::create("one-long-string"));
+
+  if (bag.countOf(String::create("one-long-string")) != 2 || bag.countOf(String::create("none-long-string")) != 0) {
+    return 11;
+  }
+
+  if (words.firstIndexOf("green") != 1 || colors.firstIndexOf('x') != -1) {
+    return 12;
+  }
+
+  return 0;
+}

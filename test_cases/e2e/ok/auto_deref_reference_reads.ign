@@ -1,0 +1,105 @@
+// e2e: std
+// A local of type `&T` or `&mut T` over a scalar (a number, `boolean` or
+// `char`) reads as the value it refers to when an operator needs a value:
+// arithmetic, comparison and equality operands, and unary `-` and `!`, as long
+// as the other operand is not itself a reference.
+import Io from "std::io";
+
+function countdown(count: &mut i32): i32 {
+  let mut steps: i32 = 0;
+
+  while (count > 0) {
+    count -= 1;
+    steps += 1;
+  }
+
+  return steps;
+}
+
+function drain(remaining: &mut u64): u64 {
+  let mut steps: u64 = 0;
+
+  while (remaining > 0) {
+    remaining -= 1;
+    steps += 1;
+  }
+
+  return steps;
+}
+
+function passesTheReferenceItself(count: &mut i32): i32 {
+  return countdown(count);
+}
+
+function main(): i32 {
+  let mut value: i32 = 3;
+  let reference: &mut i32 = &mut value;
+
+  if (reference != 3 || !(reference == 3)) {
+    return 1;
+  }
+
+  if (!(reference > 2) || reference < 3 || !(reference >= 3) || reference <= 2) {
+    return 2;
+  }
+
+  if (!(2 < reference) || 3 < reference || !(3 == reference) || 3 != reference) {
+    return 3;
+  }
+
+  let sum: i32 = reference + 4;
+  let difference: i32 = 10 - reference;
+  let product: i32 = reference * referenceFactor();
+  let negated: i32 = -reference;
+
+  if (sum != 7 || difference != 7 || product != 6 || negated != -3) {
+    return 4;
+  }
+
+  let other: i32 = 5;
+  let total: i32 = other + reference;
+
+  if (total != 8) {
+    return 5;
+  }
+
+  let steps: i32 = passesTheReferenceItself(reference);
+
+  if (steps != 3 || value != 0) {
+    return 6;
+  }
+
+  let mut remaining: u64 = 4;
+
+  if (drain(&mut remaining) != 4 || remaining != 0) {
+    return 7;
+  }
+
+  let ratio: f64 = 2.5;
+  let ratioReference: &f64 = &ratio;
+
+  if (ratioReference * 2.0 != 5.0 || !(ratioReference > 2.0)) {
+    return 8;
+  }
+
+  let flag: boolean = true;
+  let flagReference: &boolean = &flag;
+
+  if (!flagReference || flagReference != true || !(flagReference && true) || (flagReference && false)) {
+    return 9;
+  }
+
+  let letter: char = 'ñ';
+  let letterReference: &char = &letter;
+
+  if (letterReference != 'ñ' || letterReference == 'n' || !(letterReference > 'a')) {
+    return 10;
+  }
+
+  Io::println(`${reference}`.toStr());
+  return 0;
+}
+
+function referenceFactor(): i32 {
+  return 2;
+}

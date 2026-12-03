@@ -1122,3 +1122,46 @@ function loweringStepValueUsesASingleEvaluatedPlace(): void {
   loweringAssertRenderedContains(&rendered, "_step_reference");
   Test::assertSnapshot("lowering-step-value", rendered.toStr());
 }
+
+/// `==` and `!=` on an `Eq`-bounded type parameter lower to the `@eq<T>`
+/// node over references to both operands, negated for `!=`.
+@test
+function loweringEqualityOnAnEqBoundedTypeParamBecomesBuiltinEq(): void {
+  let rendered: String = loweringRender(
+    "trait Eq {\n  equals(&self, other: &Self): boolean;\n}\n\nfunction same<T: Eq>(left: T, right: T): boolean {\n  return left == right;\n}\n\nfunction differ<T: Eq>(left: T, right: T): boolean {\n  return left != right;\n}\n",
+  );
+
+  loweringAssertRenderedContains(&rendered, "BuiltinEq");
+  loweringAssertRenderedContains(&rendered, "Not");
+  loweringAssertRenderedOmits(&rendered, "Binary");
+}
+
+/// Equality on concrete primitives keeps lowering to a plain binary node.
+@test
+function loweringEqualityOnPrimitivesStaysBinary(): void {
+  let rendered: String = loweringRender(
+    "function same(left: i32, right: i32): boolean {\n  return left == right;\n}\n",
+  );
+
+  loweringAssertRenderedOmits(&rendered, "BuiltinEq");
+}
+
+/// An operand that is a reference to a scalar is read through a dereference
+/// in a comparison and under unary `-`; a plain operand is not.
+@test
+function loweringReadsAReferenceToAScalarThroughADereference(): void {
+  let rendered: String = loweringRender(
+    "function probe(count: &mut i32): i32 {\n  if (count > 0) {\n    return -count;\n  }\n\n  return 0;\n}\n",
+  );
+
+  loweringAssertRenderedContains(&rendered, "Dereference");
+}
+
+@test
+function loweringDoesNotDereferenceAPlainOperand(): void {
+  let rendered: String = loweringRender(
+    "function probe(count: i32): i32 {\n  if (count > 0) {\n    return -count;\n  }\n\n  return 0;\n}\n",
+  );
+
+  loweringAssertRenderedOmits(&rendered, "Dereference");
+}
