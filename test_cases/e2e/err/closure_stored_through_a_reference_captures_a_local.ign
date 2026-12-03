@@ -1,0 +1,24 @@
+// e2e: err
+//
+// A closure stored through a reference outlives the function that wrote it,
+// so it cannot hold a reference to a local of that function: the local is
+// dropped when the function returns. The same goes for a reference parameter:
+// the borrow ends with the call.
+type Thunk = () -> u64;
+
+function storeLocal(slot: &mut Thunk): void {
+  let text: String = String::create("local-heap-string-long-enough-to-allocate");
+  *slot = (): u64 -> text.length();
+}
+
+function storeBorrowed(slot: &mut Thunk, text: &String): void {
+  *slot = (): u64 -> text.length();
+}
+
+function main(): i32 {
+  let mut thunk: Thunk = (): u64 -> {
+    return 0;
+  };
+  storeLocal(&mut thunk);
+  return 0;
+}

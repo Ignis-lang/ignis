@@ -23,7 +23,9 @@ import Id from "@compiler::ids";
 ///     body (the function's result crosses the frame boundary), including a
 ///     closure literal written into an aggregate built in that position;
 ///   - an assignment whose target is a field, an index, a static place, or
-///     a dereference (the place outlives the assignment);
+///     a dereference (the place outlives the assignment, and owns the stored
+///     closure, so a closure literal written there heap-allocates too:
+///     `*slot = (): u64 -> text.length();`);
 ///   - a record-initializer field, an enum-variant payload, or a
 ///     vector/tuple literal element (the aggregate may itself outlive the
 ///     frame);
@@ -884,8 +886,9 @@ export namespace Escape {
   }
 
   /// Mark the closures a value reaching a non-result escaping position can
-  /// evaluate to: an assignment to a field, index or dereference, a record-initializer field,
-  /// an enum payload, a vector or tuple element.
+  /// evaluate to: a record-initializer field, an enum payload, a vector or
+  /// tuple element. (An assignment to a field, index, static or dereference
+  /// uses `markEscapingResult`: the place owns the stored closure.)
   ///
   /// A closure literal written straight into one of these positions is not
   /// marked: nothing on the other side owns its environment, so
@@ -1192,8 +1195,12 @@ export namespace Escape {
           };
         }
 
+        // The place owns what is stored into it and drops it, so a closure
+        // literal written straight into it takes a heap environment just like
+        // a result: a stack environment would be gone once the frame that
+        // built it returns, while the place (`*slot = literal`) lives on.
         if (complexTarget) {
-          Escape::markEscapingArgument(hir, aliases, escaping, assignNode.value);
+          Escape::markEscapingResult(hir, aliases, escaping, assignNode.value);
         }
 
         Escape::scanForEscapes(hir, defStore, aliases, escaping, assignNode.target);

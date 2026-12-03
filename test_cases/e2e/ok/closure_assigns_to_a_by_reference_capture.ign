@@ -1,0 +1,52 @@
+// e2e: std
+// A closure that assigns to a variable it captures by reference replaces the
+// value the variable holds: the old value is dropped once, right before the
+// store, and the enclosing scope sees the new value after every call. Covers
+// a String, a record with a drop, numeric captures (plain and compound
+// assignment) and a closure called twice.
+import Io from "std::io";
+
+@implements(Drop)
+record Tracked {
+  public id: i32;
+
+  drop(&mut self): void {
+    Io::println(`drop ${self.id}`.toStr());
+  }
+}
+
+function make(id: i32): Tracked {
+  Io::println(`make ${id}`.toStr());
+  return Tracked { id: id };
+}
+
+function main(): i32 {
+  let mut text: String = String::create("first-heap-string-long-enough-to-allocate");
+  let setText = (): void -> {
+    text = String::create("second-heap-string-long-enough-to-allocate");
+  };
+  setText();
+  setText();
+  Io::println(text.toStr());
+
+  let mut tracked: Tracked = make(1);
+  let replace = (): void -> {
+    tracked = make(2);
+  };
+  Io::println("before");
+  replace();
+  Io::println("middle");
+  replace();
+  Io::println(`after ${tracked.id}`.toStr());
+
+  let mut counter: i32 = 1;
+  let bump = (): void -> {
+    counter = counter + 4;
+    counter += 1;
+  };
+  bump();
+  bump();
+  Io::println(`counter ${counter}`.toStr());
+
+  return counter - 11;
+}

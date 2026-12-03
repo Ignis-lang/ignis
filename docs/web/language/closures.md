@@ -161,6 +161,18 @@ function spawn(@sendable task: () -> i32): i32 {
 Non-escaping closures keep their environment on the stack. Escaping ones get a heap-allocated
 environment and a drop function, which is the cost you are agreeing to when you let one escape.
 
+A closure written into a place that outlives the statement escapes: a field, an index, a static,
+or a dereference such as `*slot = (): u64 -> total;` with `slot: &mut Thunk`. The place owns the
+stored closure, so its environment is heap-allocated and the place drops it, including when a later
+assignment replaces it. What the closure captures by reference must outlive the function, which a
+local or a reference parameter does not: such a program is rejected with `A0170` ("closure escapes
+its scope while capturing ... by reference"). Capture it by value instead (`@move`, or a `Copy`
+value).
+
+Assigning to a variable that a closure captures by reference replaces the value in the enclosing
+scope: the old value is dropped once and the next read, inside or outside the closure, sees the
+new one.
+
 ## Function pointers
 
 `fn(A, B) -> R` is a function value with no environment, next to the closure type `(A, B) -> R`. It

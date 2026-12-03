@@ -1,0 +1,51 @@
+// e2e: std
+// A closure written through a `&mut` outlives the function that built it, so
+// escape analysis gives it a heap environment: what it captures by value or
+// by move (`@move`, a snapshot owned by the closure) is still there when the
+// closure is called after the function returned. The stored closure owns its environment and frees it once.
+import Io from "std::io";
+
+type Thunk = () -> u64;
+
+record Holder {
+  public thunk: Thunk;
+}
+
+function storeOwned(slot: &mut Thunk, label: String): void {
+  *slot = (): u64 -> (@move label).length();
+}
+
+function storeCopy(slot: &mut Thunk, base: u64): void {
+  let doubled: u64 = base * 2;
+  *slot = (): u64 -> doubled + 1;
+}
+
+function storeInField(holder: &mut Holder, base: u64): void {
+  let tripled: u64 = base * 3;
+  holder.thunk = (): u64 -> tripled;
+}
+
+function zero(): u64 {
+  return 0;
+}
+
+function main(): i32 {
+  let mut thunk: Thunk = (): u64 -> {
+    return 0;
+  };
+
+  storeOwned(&mut thunk, String::create("owned-heap-string-long-enough-to-allocate"));
+  Io::println(`owned ${thunk()}`.toStr());
+
+  storeCopy(&mut thunk, 20);
+  Io::println(`copy ${thunk()}`.toStr());
+
+  let mut holder: Holder = Holder { thunk: (): u64 -> zero() };
+  storeInField(&mut holder, 5);
+  Io::println(`field ${(holder.thunk)()}`.toStr());
+
+  storeInField(&mut holder, 7);
+  Io::println(`field again ${(holder.thunk)()}`.toStr());
+
+  return 0;
+}

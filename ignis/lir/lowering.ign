@@ -3904,6 +3904,30 @@ export namespace LirLowering {
     return Lir::Operand::Temp(dest);
   }
 
+  /// Drops the value a by-reference capture still holds, just before the store
+  /// that replaces it. The capture's slot holds a pointer, not the value, so
+  /// the scheduled overwrite drop of the captured variable cannot name a local
+  /// to drop; the drop runs through the pointer instead.
+  function emitByrefOverwriteDrop(
+    dropSchedules: &Hir::DropSchedules,
+    function_: &mut Lir::FunctionLir,
+    state: &mut LirLowering::LowerState,
+    assign: Hir::HirId,
+    pointerTemp: Lir::TempId,
+    valueType: Analyzer::TypeId,
+  ): void {
+    let drops: Vector<Analyzer::DefinitionId> = dropSchedules.overwriteDrops(assign);
+
+    if (drops.isEmpty()) {
+      return;
+    }
+
+    LirLowering::pushInstr(function_, state, Lir::Instr::DropInPlace(Lir::InstrDropInPlace {
+      ptr: Lir::Operand::Temp(pointerTemp),
+      ty: valueType,
+    }));
+  }
+
   function lowerByrefAssign(
     defStore: &mut Analyzer::DefinitionStore,
     typeStore: &mut Analyzer::TypeStore,
@@ -3936,7 +3960,7 @@ export namespace LirLowering {
     };
 
     let Option::SOME(operation) = assignNode.operation else {
-      LirLowering::emitOverwriteDrops(dropSchedules, function_, state, assignId);
+      LirLowering::emitByrefOverwriteDrop(dropSchedules, function_, state, assignId, pointerTemp, targetType);
 
       LirLowering::pushInstr(function_, state, Lir::Instr::StorePtr(Lir::InstrStorePtr {
         ptr: Lir::Operand::Temp(pointerTemp),
@@ -3962,7 +3986,7 @@ export namespace LirLowering {
       right: value,
     }));
 
-    LirLowering::emitOverwriteDrops(dropSchedules, function_, state, assignId);
+    LirLowering::emitByrefOverwriteDrop(dropSchedules, function_, state, assignId, pointerTemp, targetType);
 
     LirLowering::pushInstr(function_, state, Lir::Instr::StorePtr(Lir::InstrStorePtr {
       ptr: Lir::Operand::Temp(pointerTemp),
@@ -4111,7 +4135,9 @@ export namespace LirLowering {
     // old one (`*r = combine(*r)`) still sees it; the old value is dropped
     // right before the store that replaces it.
     if (LirLowering::isReferenceDereferenceTarget(typeStore, hirStore, assignNode.target)) {
-      if (Borrowck::needsDropType(defStore, typeStore, targetType)) {
+      // A closure's environment is freed through its drop function, which the
+      // type does not announce, so a closure place is dropped too.
+      if (Borrowck::needsDropType(defStore, typeStore, targetType) || Hir::typeIsFunction(typeStore, targetType)) {
         LirLowering::pushInstr(function_, state, Lir::Instr::DropInPlace(Lir::InstrDropInPlace {
           ptr: Lir::copyOperand(&targetPtr),
           ty: targetType,
