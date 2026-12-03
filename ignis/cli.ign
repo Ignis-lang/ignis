@@ -108,6 +108,8 @@ export record CliOptions {
   public fmtEmitDiff: boolean;
   /// Explicit project directory to document (doc only).
   public docProject: Option<String>;
+  /// Leaves private items and members out of the document (doc only).
+  public docPublicOnly: boolean;
   /// What `ignis init` creates (init only).
   public init: InitOptions;
 
@@ -150,6 +152,7 @@ export record CliOptions {
       fmtStdinJson: false,
       fmtEmitDiff: false,
       docProject: Option::NONE,
+      docPublicOnly: false,
       init: InitOptions::create(),
     };
   }
@@ -884,8 +887,8 @@ function flagEqualsValue(argument: &String, flagName: str): Option<String> {
 /// Parses one `doc` argument, returning the index of the next one.
 ///
 /// `doc` takes what the host's `DocCommand` takes and nothing else: one path,
-/// `--project`, `--std-path`, `-o`/`--output`, and `--json`, which selects the
-/// only format there is.
+/// `--project`, `--std-path`, `-o`/`--output`, `--public-only`, and `--json`,
+/// which selects the only format there is.
 function parseDocArgument(
   arguments: &Vector<String>,
   argument: &String,
@@ -895,6 +898,11 @@ function parseDocArgument(
   let mut optionsRef: &mut CliOptions = options;
 
   if (argument.equals("--json")) {
+    return Result::OK(index + 1);
+  }
+
+  if (argument.equals("--public-only")) {
+    optionsRef.docPublicOnly = true;
     return Result::OK(index + 1);
   }
 
@@ -2183,6 +2191,7 @@ export function helpText(): String {
   text.pushStr("      --output <FILE>       Write the JSON document here instead of stdout (doc only;\n");
   text.pushStr("                            -o works too)\n");
   text.pushStr("      --json                Emit JSON, the only format there is (doc only)\n");
+  text.pushStr("      --public-only         Leave private items and members out of the document (doc only)\n");
   text.pushStr("      --check               Validate formatting without rewriting files (fmt only)\n");
   text.pushStr("      --config <FILE>       Explicit formatter config file (fmt only)\n");
   text.pushStr("      --indent-width <N>    Override formatter indentation width (fmt only)\n");
@@ -2426,6 +2435,28 @@ function cliRejectsAValueForDocJson(): void {
     cliParseError(&arguments).toStr(),
     "error: unexpected value 'true' for '--json' found; no more were expected",
   );
+}
+
+/// `--public-only` is a doc switch: off by default, and no other command takes it.
+@test
+function cliParsesDocPublicOnly(): void {
+  let mut plain: Vector<String> = Vector::new<String>();
+  cliPush(&mut plain, "doc");
+  cliPush(&mut plain, "std/io/mod.ign");
+  Test::assertEq<boolean>(cliParse(&plain).docPublicOnly, false);
+
+  let mut filtered: Vector<String> = Vector::new<String>();
+  cliPush(&mut filtered, "doc");
+  cliPush(&mut filtered, "--public-only");
+  cliPush(&mut filtered, "std/io/mod.ign");
+  let options: CliOptions = cliParse(&filtered);
+  Test::assertEq<boolean>(options.docPublicOnly, true);
+  Test::assertEq<str>(cliPathText(&options).toStr(), "std/io/mod.ign");
+
+  let mut other: Vector<String> = Vector::new<String>();
+  cliPush(&mut other, "check");
+  cliPush(&mut other, "--public-only");
+  Test::assertEq<boolean>(cliParseError(&other).startsWith("error:"), true);
 }
 
 /// `doc` rejects what its host counterpart does not take: build flags, a

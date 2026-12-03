@@ -361,6 +361,51 @@ ignis check-std -o out
 - It emits one translation unit for the whole library, `<dir>/ignis_std.c`, and writes no `ignis_std.h`.
 - It resolves the std root the way `build-std` does: a governing `ignis.toml` `std_path` wins over `IGNIS_STD_PATH`, and the std next to the binary is the last fallback.
 
+## `ignis doc`
+
+Extract API documentation from doc comments as one JSON package.
+
+```bash
+ignis doc std/io/mod.ign --std-path std --output api.json
+ignis doc std/io/mod.ign --std-path std --public-only --output api.json
+```
+
+- `--output <FILE>` (or `-o`) writes the package there instead of stdout, without a trailing newline. `--json` selects the only format there is. `--project <DIR>` documents that project.
+- `--public-only` leaves out every private item and every private member, and the overload numbers (below) count the members that are left. Without it the package is complete, so a reader (the website) can filter on `visibility` itself.
+
+The package is `{ "entry", "modules": [{ "name", "doc"? }], "items": [...] }`. Each item is:
+
+```json
+{
+  "module": "std::string",
+  "path": "std::string::String",
+  "name": "String",
+  "kind": "record",
+  "visibility": "public",
+  "signature": "record String",
+  "doc": "...",
+  "members": [ ... ]
+}
+```
+
+`members` (record fields, enum variants and methods, trait methods) is left out when empty. A member is:
+
+```json
+{
+  "name": "split",
+  "kind": "method",
+  "visibility": "public",
+  "signature": "split(&self, separator: char): Vector<String>",
+  "overloadIndex": 2,
+  "overloads": 3,
+  "doc": "..."
+}
+```
+
+- `visibility` is `"public"` or `"private"`, with the meaning it has on an item: a field or method is public only when it is declared `public` (the language's default is private); enum variants and trait methods are public. Every member carries it; it was missing before, so private helpers such as `growTo` were indistinguishable from public methods.
+- `overloadIndex` (0-based) and `overloads` (the size of the group) appear on methods only. Overloads stay separate member entries, as before, listed next to each other and ordered by signature; a group is the run of methods with one name that are all static or all instance methods. A website shows one entry per name by grouping on `(name, static or not)` and taking `overloads` as the number of variants. A method with no overloads has `overloadIndex: 0` and `overloads: 1`. Fields and variants carry neither.
+- Nothing else changed: the order of items and members, and every other key, are as before, so a reader that ignores the new keys keeps working.
+
 ## `ignis doctor`
 
 Report how the installed compiler is set up.

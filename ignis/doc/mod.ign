@@ -15,6 +15,9 @@ export namespace Doc {
     public kind: static str;
     public signature: String;
     public doc: Option<String>;
+    /// Fields and methods are public only when declared `public`; variants
+    /// and trait methods are part of the public surface of their owner.
+    public isPublic: boolean;
   }
 
   /// One documented declaration.
@@ -50,7 +53,7 @@ export namespace Doc {
   }
 
   /// Builds the package and returns it as pretty JSON, without a trailing
-  /// newline.
+  /// newline. `publicOnly` leaves out every private item and member.
   function packageJson(
     program: &Doc::DocProgram,
     modules: &Vector<Ast::Module>,
@@ -58,6 +61,7 @@ export namespace Doc {
     defs: &Analyzer::DefinitionStore,
     types: &Analyzer::TypeStore,
     symbols: &Analyzer::SymbolTable,
+    publicOnly: boolean,
   ): String {
     let exported: Vector<String> = Doc::exportedPaths(program, modules, records);
     let mut items: Vector<Doc::DocItem> = Vector::new<Doc::DocItem>();
@@ -84,7 +88,7 @@ export namespace Doc {
     let mut entries: Vector<JsonObjectEntry> = Vector::new<JsonObjectEntry>();
     entries.push(JsonObjectEntry::create("entry", JsonValue::fromString(program.entry.clone())));
     entries.push(JsonObjectEntry::create("modules", Doc::modulesJson(program, modules)));
-    entries.push(JsonObjectEntry::create("items", Doc::itemsJson(&items)));
+    entries.push(JsonObjectEntry::create("items", Doc::itemsJson(&items, publicOnly)));
 
     let package: JsonValue = JsonValue::object(entries);
     return Json::toJsonStringPretty(&package);
@@ -250,10 +254,10 @@ export namespace Doc {
           return;
         }
 
-        Doc::documentRecord(defId, &recordItem.name, exportedHere, scope, exported, defs, types, symbols, outRef);
+        Doc::documentRecord(defId, module, analysis, &recordItem.fields, &recordItem.methods, &recordItem.name, exportedHere, scope, exported, defs, types, symbols, outRef);
       },
       Option::SOME(Ast::Item::Node::Enum(enumItem)) -> {
-        Doc::documentEnum(defId, &enumItem.name, exportedHere, scope, exported, defs, types, symbols, outRef);
+        Doc::documentEnum(defId, module, analysis, &enumItem.methods, &enumItem.name, exportedHere, scope, exported, defs, types, symbols, outRef);
       },
       Option::SOME(Ast::Item::Node::Trait(traitItem)) -> {
         Doc::documentTrait(defId, &traitItem.name, exportedHere, scope, exported, defs, types, symbols, outRef);
@@ -373,6 +377,10 @@ export namespace Doc {
 
   function documentRecord(
     defId: Option<Analyzer::DefinitionId>,
+    module: &Ast::Module,
+    analysis: &Analyzer::AnalyzerOutput,
+    fieldPatterns: &Vector<Ast::PatternId>,
+    methodItems: &Vector<Ast::ItemId>,
     name: &String,
     exportedHere: boolean,
     scope: &Doc::DocScope,
@@ -403,6 +411,7 @@ export namespace Doc {
             kind: "field",
             signature: `${fieldName.toStr()}: ${fieldType.toStr()}`,
             doc: Doc::cloneDoc(defs.docOf(*fieldId)),
+            isPublic: Doc::fieldIsPublic(module, fieldPatterns, &fieldName),
           });
         }
       }
@@ -410,8 +419,9 @@ export namespace Doc {
       fieldIndex += 1;
     }
 
-    Doc::appendMethods(&recordDef.staticMethods, defs, types, symbols, &mut members);
-    Doc::appendMethods(&recordDef.instanceMethods, defs, types, symbols, &mut members);
+    let publicMethods: Vector<u64> = Doc::publicMethodIds(module, analysis, methodItems);
+    Doc::appendMethods(&recordDef.staticMethods, &publicMethods, defs, types, symbols, &mut members);
+    Doc::appendMethods(&recordDef.instanceMethods, &publicMethods, defs, types, symbols, &mut members);
 
     let path: String = Doc::joinPath(&scope.prefix, name);
     let isPublic: boolean = exportedHere || Doc::containsText(exported, &path);
@@ -434,6 +444,9 @@ export namespace Doc {
 
   function documentEnum(
     defId: Option<Analyzer::DefinitionId>,
+    module: &Ast::Module,
+    analysis: &Analyzer::AnalyzerOutput,
+    methodItems: &Vector<Ast::ItemId>,
     name: &String,
     exportedHere: boolean,
     scope: &Doc::DocScope,
@@ -466,15 +479,22 @@ export namespace Doc {
             signature.pushStr(")");
           }
 
-          members.push(Doc::DocMember { name: variantName, kind: "variant", signature: signature, doc: Option::NONE });
+          members.push(Doc::DocMember {
+            name: variantName,
+            kind: "variant",
+            signature: signature,
+            doc: Option::NONE,
+            isPublic: true,
+          });
         }
       }
 
       variantIndex += 1;
     }
 
-    Doc::appendMethods(&enumDef.staticMethods, defs, types, symbols, &mut members);
-    Doc::appendMethods(&enumDef.instanceMethods, defs, types, symbols, &mut members);
+    let publicMethods: Vector<u64> = Doc::publicMethodIds(module, analysis, methodItems);
+    Doc::appendMethods(&enumDef.staticMethods, &publicMethods, defs, types, symbols, &mut members);
+    Doc::appendMethods(&enumDef.instanceMethods, &publicMethods, defs, types, symbols, &mut members);
 
     let path: String = Doc::joinPath(&scope.prefix, name);
     let isPublic: boolean = exportedHere || Doc::containsText(exported, &path);
@@ -561,7 +581,7 @@ export namespace Doc {
 
     while (methodIndex < traitDef.methods.length()) {
       if (let Option::SOME(methodId) = traitDef.methods.get(methodIndex)) {
-        if (let Option::SOME(member) = Doc::methodMember(*methodId, true, defs, types, symbols)) {
+        if (let Option::SOME(member) = Doc::methodMember(*methodId, true, true, defs, types, symbols)) {
           members.push(member);
         }
       }
@@ -736,6 +756,7 @@ export namespace Doc {
   /// the order the host settles its hash-map method tables into.
   function appendMethods(
     methodIds: &Vector<Analyzer::DefinitionId>,
+    publicMethods: &Vector<u64>,
     defs: &Analyzer::DefinitionStore,
     types: &Analyzer::TypeStore,
     symbols: &Analyzer::SymbolTable,
@@ -748,7 +769,9 @@ export namespace Doc {
 
     while (index < methodIds.length()) {
       if (let Option::SOME(methodId) = methodIds.get(index)) {
-        if (let Option::SOME(member) = Doc::methodMember(*methodId, false, defs, types, symbols)) {
+        let isPublic: boolean = Doc::containsId(publicMethods, methodId.raw());
+
+        if (let Option::SOME(member) = Doc::methodMember(*methodId, false, isPublic, defs, types, symbols)) {
           names.push(member.name.clone());
           signatures.push(member.signature.clone());
           collected.push(member);
@@ -783,6 +806,7 @@ export namespace Doc {
   function methodMember(
     methodId: Analyzer::DefinitionId,
     inTrait: boolean,
+    isPublic: boolean,
     defs: &Analyzer::DefinitionStore,
     types: &Analyzer::TypeStore,
     symbols: &Analyzer::SymbolTable,
@@ -829,6 +853,7 @@ export namespace Doc {
       kind: "method",
       signature: signature,
       doc: Doc::cloneDoc(defs.docOf(methodId)),
+      isPublic: isPublic,
     });
   }
 
@@ -1089,7 +1114,76 @@ export namespace Doc {
       kind: member.kind,
       signature: member.signature.clone(),
       doc: Doc::cloneDoc(member.doc.asRef()),
+      isPublic: member.isPublic,
     };
+  }
+
+  /// The definition ids of the methods declared `public`. The binder gives
+  /// every method `PUBLIC` in its definition, so the modifier is read from
+  /// the declaration; a method with no modifier is private.
+  function publicMethodIds(
+    module: &Ast::Module,
+    analysis: &Analyzer::AnalyzerOutput,
+    methodItems: &Vector<Ast::ItemId>,
+  ): Vector<u64> {
+    let mut ids: Vector<u64> = Vector::new<u64>();
+    let mut index: u64 = 0;
+
+    while (index < methodItems.length()) {
+      if (let Option::SOME(itemId) = methodItems.get(index)) {
+        if (let Option::SOME(Ast::Item::Node::Function(functionItem)) = module.items.get(*itemId)) {
+          if (Doc::metadataIsPublic(&functionItem.metadata)) {
+            if (let Option::SOME(defId) = Doc::itemDefinition(analysis, *itemId)) {
+              ids.push(defId.raw() as u64);
+            }
+          }
+        }
+      }
+
+      index += 1;
+    }
+
+    return ids;
+  }
+
+  function containsId(ids: &Vector<u64>, target: u32): boolean {
+    let mut index: u64 = 0;
+
+    while (index < ids.length()) {
+      if (let Option::SOME(id) = ids.get(index)) {
+        if (*id == target as u64) {
+          return true;
+        }
+      }
+
+      index += 1;
+    }
+
+    return false;
+  }
+
+  /// Whether the record field named `name` is written `public`. The analyzer
+  /// does not keep a field's visibility, so it is read from the declaration.
+  function fieldIsPublic(
+    module: &Ast::Module,
+    fieldPatterns: &Vector<Ast::PatternId>,
+    name: &String
+  ): boolean {
+    let mut index: u64 = 0;
+
+    while (index < fieldPatterns.length()) {
+      if (let Option::SOME(patternId) = fieldPatterns.get(index)) {
+        if (let Option::SOME(Ast::Pattern::Node::Binding(binding)) = module.patterns.get(*patternId)) {
+          if (binding.name.equals(name)) {
+            return Doc::metadataIsPublic(&binding.metadata);
+          }
+        }
+      }
+
+      index += 1;
+    }
+
+    return false;
   }
 
   function joinPath(prefix: &String, name: &String): String {
@@ -1257,7 +1351,7 @@ export namespace Doc {
     return JsonValue::array(entries);
   }
 
-  function itemsJson(items: &Vector<Doc::DocItem>): JsonValue {
+  function itemsJson(items: &Vector<Doc::DocItem>, publicOnly: boolean): JsonValue {
     let mut moduleKeys: Vector<String> = Vector::new<String>();
     let mut pathKeys: Vector<String> = Vector::new<String>();
     let mut keyIndex: u64 = 0;
@@ -1278,7 +1372,9 @@ export namespace Doc {
     while (index < order.length()) {
       if (let Option::SOME(position) = order.get(index)) {
         if (let Option::SOME(item) = items.get(*position)) {
-          entries.push(Doc::itemJson(item));
+          if (!publicOnly || item.isPublic) {
+            entries.push(Doc::itemJson(item, publicOnly));
+          }
         }
       }
 
@@ -1288,7 +1384,7 @@ export namespace Doc {
     return JsonValue::array(entries);
   }
 
-  function itemJson(item: &Doc::DocItem): JsonValue {
+  function itemJson(item: &Doc::DocItem, publicOnly: boolean): JsonValue {
     let mut fields: Vector<JsonObjectEntry> = Vector::new<JsonObjectEntry>();
     let visibility: str = item.isPublic ? "public" : "private";
 
@@ -1303,13 +1399,26 @@ export namespace Doc {
       fields.push(JsonObjectEntry::create("doc", JsonValue::fromString(doc.clone())));
     }
 
-    if (item.members.length() > 0) {
+    let mut shown: Vector<u64> = Vector::new<u64>();
+    let mut shownIndex: u64 = 0;
+
+    while (shownIndex < item.members.length()) {
+      if (let Option::SOME(member) = item.members.get(shownIndex)) {
+        if (!publicOnly || member.isPublic) {
+          shown.push(shownIndex);
+        }
+      }
+
+      shownIndex += 1;
+    }
+
+    if (shown.length() > 0) {
       let mut members: Vector<JsonValue> = Vector::new<JsonValue>();
       let mut index: u64 = 0;
 
-      while (index < item.members.length()) {
-        if (let Option::SOME(member) = item.members.get(index)) {
-          members.push(Doc::memberJson(member));
+      while (index < shown.length()) {
+        if (let Option::SOME(member) = Doc::shownMember(&item.members, &shown, index)) {
+          members.push(Doc::memberJson(member, Doc::overloadPosition(&item.members, &shown, index)));
         }
 
         index += 1;
@@ -1321,12 +1430,98 @@ export namespace Doc {
     return JsonValue::object(fields);
   }
 
-  function memberJson(member: &Doc::DocMember): JsonValue {
+  /// Where one overload sits among the methods that share its name.
+  record OverloadPosition {
+    /// 0-based position in the run, `0` for a member that is not a method.
+    public index: u64;
+    /// Size of the run, `0` for a member that is not a method.
+    public count: u64;
+  }
+
+  function isStaticMethod(member: &Doc::DocMember): boolean {
+    return member.signature.startsWith("static ");
+  }
+
+  /// Whether `left` and `right` are overloads of one another: methods with
+  /// one name that are both static or both instance.
+  function sameOverloadGroup(left: &Doc::DocMember, right: &Doc::DocMember): boolean {
+    return String::create(left.kind).equals(right.kind) && String::create(left.kind).equals("method") && left.name.equals(&right.name) && Doc::isStaticMethod(left) == Doc::isStaticMethod(right);
+  }
+
+  /// The `position`-th member of the `shown` ones, `shown` holding indices
+  /// into `members`.
+  function shownMember(
+    members: &Vector<Doc::DocMember>,
+    shown: &Vector<u64>,
+    position: u64
+  ): Option<&Doc::DocMember> {
+    let Option::SOME(memberIndex) = shown.get(position) else {
+      return Option::NONE;
+    };
+
+    return members.get(*memberIndex);
+  }
+
+  /// The overload run the `position`-th shown member belongs to. Runs are
+  /// adjacent because `appendMethods` orders static and instance methods by
+  /// name.
+  function overloadPosition(
+    members: &Vector<Doc::DocMember>,
+    shown: &Vector<u64>,
+    position: u64
+  ): Doc::OverloadPosition {
+    let Option::SOME(current) = Doc::shownMember(members, shown, position) else {
+      return Doc::OverloadPosition { index: 0, count: 0 };
+    };
+
+    if (!String::create(current.kind).equals("method")) {
+      return Doc::OverloadPosition { index: 0, count: 0 };
+    }
+
+    let mut first: u64 = position;
+
+    while (first > 0) {
+      let Option::SOME(previous) = Doc::shownMember(members, shown, first - 1) else {
+        break;
+      };
+
+      if (!Doc::sameOverloadGroup(previous, current)) {
+        break;
+      }
+
+      first -= 1;
+    }
+
+    let mut end: u64 = position + 1;
+
+    while (end < shown.length()) {
+      let Option::SOME(next) = Doc::shownMember(members, shown, end) else {
+        break;
+      };
+
+      if (!Doc::sameOverloadGroup(current, next)) {
+        break;
+      }
+
+      end += 1;
+    }
+
+    return Doc::OverloadPosition { index: position - first, count: end - first };
+  }
+
+  function memberJson(member: &Doc::DocMember, overload: Doc::OverloadPosition): JsonValue {
     let mut fields: Vector<JsonObjectEntry> = Vector::new<JsonObjectEntry>();
+    let visibility: str = member.isPublic ? "public" : "private";
 
     fields.push(JsonObjectEntry::create("name", JsonValue::fromString(member.name.clone())));
     fields.push(JsonObjectEntry::create("kind", JsonValue::stringValue(member.kind)));
+    fields.push(JsonObjectEntry::create("visibility", JsonValue::stringValue(visibility)));
     fields.push(JsonObjectEntry::create("signature", JsonValue::fromString(member.signature.clone())));
+
+    if (overload.count > 0) {
+      fields.push(JsonObjectEntry::create("overloadIndex", JsonValue::unsignedValue(overload.index)));
+      fields.push(JsonObjectEntry::create("overloads", JsonValue::unsignedValue(overload.count)));
+    }
 
     if (let Option::SOME(doc) = &member.doc) {
       fields.push(JsonObjectEntry::create("doc", JsonValue::fromString(doc.clone())));
@@ -1406,4 +1601,95 @@ function docLastSegmentTakesTheTextAfterTheLastSeparator(): void {
   Test::assertEq<str>(Doc::lastSegment(&nested).toStr(), "Process");
   Test::assertEq<str>(Doc::lastSegment(&plain).toStr(), "Io");
   Test::assertEq<str>(Doc::lastSegment(&deep).toStr(), "Unix");
+}
+
+function docTestMember(
+  name: str,
+  kind: static str,
+  signature: str,
+  isPublic: boolean
+): Doc::DocMember {
+  return Doc::DocMember {
+    name: String::create(name),
+    kind: kind,
+    signature: String::create(signature),
+    doc: Option::NONE,
+    isPublic: isPublic,
+  };
+}
+
+function docTestItem(isPublic: boolean, members: Vector<Doc::DocMember>): Doc::DocItem {
+  return Doc::DocItem {
+    module: String::create("app"),
+    path: String::create("app::Text"),
+    name: String::create("Text"),
+    kind: "record",
+    isPublic: isPublic,
+    signature: String::create("record Text"),
+    doc: Option::NONE,
+    members: members,
+  };
+}
+
+function docTestMembers(): Vector<Doc::DocMember> {
+  let mut members: Vector<Doc::DocMember> = Vector::new<Doc::DocMember>();
+  members.push(docTestMember("data", "field", "data: i32", false));
+  members.push(docTestMember("concat", "method", "concat(&self, other: i32): i32", true));
+  members.push(docTestMember("concat", "method", "concat(&self, other: str): i32", true));
+  members.push(docTestMember("growTo", "method", "growTo(&mut self, size: u64): void", false));
+  members.push(docTestMember("new", "method", "static new(): Text", true));
+  members.push(docTestMember("concat", "method", "static concat(a: i32): i32", true));
+  return members;
+}
+
+/// Every member says whether it is public, like an item does.
+@test
+function docMembersCarryTheirVisibility(): void {
+  let item: Doc::DocItem = docTestItem(true, docTestMembers());
+  let text: String = Json::toJsonString(&Doc::itemJson(&item, false));
+
+  Test::assertEq<boolean>(text.contains(&String::create("{\"name\":\"data\",\"kind\":\"field\",\"visibility\":\"private\",")), true);
+  Test::assertEq<boolean>(text.contains(&String::create("{\"name\":\"growTo\",\"kind\":\"method\",\"visibility\":\"private\",")), true);
+  Test::assertEq<boolean>(text.contains(&String::create("{\"name\":\"new\",\"kind\":\"method\",\"visibility\":\"public\",")), true);
+}
+
+/// Overloads stay separate entries, each told apart by its index and the size
+/// of its group. A static method does not join an instance method's group,
+/// and a field carries neither number.
+@test
+function docMethodsNumberTheirOverloads(): void {
+  let item: Doc::DocItem = docTestItem(true, docTestMembers());
+  let text: String = Json::toJsonString(&Doc::itemJson(&item, false));
+
+  Test::assertEq<boolean>(text.contains(&String::create("\"signature\":\"concat(&self, other: i32): i32\",\"overloadIndex\":0,\"overloads\":2")), true);
+  Test::assertEq<boolean>(text.contains(&String::create("\"signature\":\"concat(&self, other: str): i32\",\"overloadIndex\":1,\"overloads\":2")), true);
+  Test::assertEq<boolean>(text.contains(&String::create("\"signature\":\"static concat(a: i32): i32\",\"overloadIndex\":0,\"overloads\":1")), true);
+  Test::assertEq<boolean>(text.contains(&String::create("\"signature\":\"data: i32\"}")), true);
+}
+
+/// `publicOnly` drops private members and counts overloads among the ones left.
+@test
+function docPublicOnlyDropsPrivateMembersAndRenumbersOverloads(): void {
+  let mut members: Vector<Doc::DocMember> = Vector::new<Doc::DocMember>();
+  members.push(docTestMember("concat", "method", "concat(&self, other: i32): i32", false));
+  members.push(docTestMember("concat", "method", "concat(&self, other: str): i32", true));
+  members.push(docTestMember("growTo", "method", "growTo(&mut self, size: u64): void", false));
+
+  let item: Doc::DocItem = docTestItem(true, members);
+  let text: String = Json::toJsonString(&Doc::itemJson(&item, true));
+
+  Test::assertEq<boolean>(text.contains(&String::create("growTo")), false);
+  Test::assertEq<boolean>(text.contains(&String::create("other: i32")), false);
+  Test::assertEq<boolean>(text.contains(&String::create("\"signature\":\"concat(&self, other: str): i32\",\"overloadIndex\":0,\"overloads\":1")), true);
+}
+
+/// `publicOnly` leaves a private item out of the list, and keeps everything
+/// when it is off.
+@test
+function docPublicOnlyDropsPrivateItems(): void {
+  let mut items: Vector<Doc::DocItem> = Vector::new<Doc::DocItem>();
+  items.push(docTestItem(false, docTestMembers()));
+
+  Test::assertEq<str>(Json::toJsonString(&Doc::itemsJson(&items, true)).toStr(), "[]");
+  Test::assertEq<boolean>(Json::toJsonString(&Doc::itemsJson(&items, false)).contains(&String::create("\"visibility\":\"private\"")), true);
 }

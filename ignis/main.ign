@@ -5657,7 +5657,8 @@ function parseDocSources(
 
 /// `ignis doc`: analyze a project or a file as `ignis check` would, then print
 /// its API documentation as the host's JSON package, or write it to
-/// `--output` without a trailing newline.
+/// `--output` without a trailing newline. `--public-only` leaves out private
+/// items and members.
 ///
 /// Analysis stops before ownership checking, as the host's does: closure
 /// conversion still runs, because the functions it creates are part of the
@@ -5686,7 +5687,7 @@ function runDoc(sourceMap: &mut SourceMap, options: &CliOptions): i32 {
     Option::NONE -> docDiscovery.discovery.entry.toString(),
   };
 
-  let Option::SOME(json) = documentSources(&docDiscovery.discovery, &sources, entry) else {
+  let Option::SOME(json) = documentSources(&docDiscovery.discovery, &sources, entry, options.docPublicOnly) else {
     return 1;
   };
 
@@ -5711,7 +5712,8 @@ function runDoc(sourceMap: &mut SourceMap, options: &CliOptions): i32 {
 function documentSources(
   discovery: &DiscoveryResult,
   sources: &DocSources,
-  entry: String
+  entry: String,
+  publicOnly: boolean
 ): Option<String> {
   let mut defStore: Analyzer::DefinitionStore = Analyzer::DefinitionStore::init();
   let mut typeStore: Analyzer::TypeStore = Analyzer::TypeStore::init();
@@ -5765,7 +5767,7 @@ function documentSources(
     return Option::NONE;
   }
 
-  return Option::SOME(Doc::packageJson(&program, &sources.modules, &records, &defStore, &typeStore, &symbols));
+  return Option::SOME(Doc::packageJson(&program, &sources.modules, &records, &defStore, &typeStore, &symbols, publicOnly));
 }
 
 /// Lower each module and run closure conversion on it, recording every

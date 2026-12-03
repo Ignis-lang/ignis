@@ -73,6 +73,10 @@ export record Counter {
     return self.value;
   }
 
+  public get(&self, offset: i32): i32 {
+    return self.value + offset;
+  }
+
   public static new(start: i32): Counter {
     return Counter { value: start };
   }
