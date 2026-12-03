@@ -2718,6 +2718,61 @@ export namespace Analyzer {
       return methods;
     }
 
+    /// Whether the written type `typeNode` is a slice type, `u8[]`, or a
+    /// top-level alias of one, `type Bytes = u8[]`, through any chain of
+    /// top-level aliases. An alias in another module or a namespace is not
+    /// followed.
+    function namesSliceType(ast: &Ast::Module, typeNode: Ast::TypeId): boolean {
+      let mut current: Ast::TypeId = typeNode;
+      let mut depth: u64 = 0;
+
+      while (depth < 16) {
+        let Option::SOME(node) = ast.types.get(current) else {
+          return false;
+        };
+
+        if (let Ast::Type::Node::Slice(_) = node) {
+          return true;
+        }
+
+        let Ast::Type::Node::Path(path) = node else {
+          return false;
+        };
+
+        if (path.segments.length() != 1) {
+          return false;
+        }
+
+        let Option::SOME(name) = path.segments.get(0) else {
+          return false;
+        };
+
+        let mut next: Option<Ast::TypeId> = Option::NONE;
+        let mut rootIndex: u64 = 0;
+
+        while (rootIndex < ast.roots.length()) {
+          if (let Option::SOME(rootId) = ast.roots.get(rootIndex)) {
+            if (let Option::SOME(Ast::Item::Node::TypeAlias(alias)) = ast.items.get(*rootId)) {
+              if (alias.name.equals(name) && alias.genericParameters.length() == 0) {
+                next = Option::SOME(alias.value);
+              }
+            }
+          }
+
+          rootIndex += 1;
+        }
+
+        let Option::SOME(following) = next else {
+          return false;
+        };
+
+        current = following;
+        depth += 1;
+      }
+
+      return false;
+    }
+
     /// Complete a Record placeholder installed by pass-1: allocate TypeParam and Field
     /// sub-defs, intern `Type::Record(defId)`, and back-patch the placeholder via replace.
     ///
@@ -2744,9 +2799,7 @@ export namespace Analyzer {
         let mut extendsSlice: boolean = false;
 
         if (let Option::SOME(targetNode) = ast.extensionTarget(itemId)) {
-          if (let Option::SOME(Ast::Type::Node::Slice(_)) = ast.types.get(targetNode)) {
-            extendsSlice = true;
-          }
+          extendsSlice = Analyzer::Binder::namesSliceType(ast, targetNode);
         }
 
         if (!extendsSlice && Analyzer::Binder::implementedTraitNames(&rec.metadata).length() == 0) {

@@ -507,6 +507,13 @@ function main(): i32 {
   same methods: the array is handed to the method as the slice `T[]` over it, its data and its
   static length. That slice is read-only, so a method taking `&mut self` is an error on a fixed
   array. A fixed array reached through a reference or a field works the same way.
+  A method whose result is a reference or a slice, or holds one (`&T`, `Option<&T>`), cannot be
+  called on a fixed array that is a temporary (a call result or a literal, `makeArray().get(0)`):
+  the result would point into an array that ends with the statement (A0139); assign the array to a
+  variable first.
+- A block may extend an alias of a slice type, `type Bytes = u8[]; extension Bytes { ... }`, with
+  no trait like the slice itself; the alias is followed through the top-level aliases of the same
+  module, and the block is the block over the slice it names.
 - The built-in `length()` and `asPtr()` of a slice win over a block's method of the same name.
   A fixed array has the built-in `length()` too (`N as u64`), which wins over a block's `length`;
   it has no `asPtr()`, so a block over `T[]` may declare that one.

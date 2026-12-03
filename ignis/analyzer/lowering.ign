@@ -2843,6 +2843,71 @@ export namespace Lowering {
     });
   }
 
+  /// A fixed array viewed as the slice over it.
+  record FixedArraySlice {
+    public slice: Hir::HirId;
+    public sliceType: Analyzer::TypeId;
+  }
+
+  /// The slice over the fixed array `arrayType` (`T[N]`, behind aliases): its
+  /// data and its static length, both read from one resolution of the array
+  /// type. `base` is the lowered receiver, a reference to the array when
+  /// `baseIsReference`. NONE when `arrayType` is not a fixed array.
+  function fixedArrayAsSlice(
+    defStore: &mut Analyzer::DefinitionStore,
+    typeStore: &mut Analyzer::TypeStore,
+    hir: &mut Hir::HirStore,
+    base: Hir::HirId,
+    baseIsReference: boolean,
+    arrayType: Analyzer::TypeId,
+    span: SourceSpan,
+  ): Option<Lowering::FixedArraySlice> {
+    let resolved: Analyzer::Typecheck::AliasResolutionResult = Analyzer::Typecheck::resolveAliasChainChecked(defStore, typeStore, arrayType);
+
+    if (resolved.cycleAlias.isSome()) {
+      return Option::NONE;
+    }
+
+    let Option::SOME(Analyzer::Type::FixedArray(arrayElement, arrayLength)) = typeStore.get(resolved.typeId) else {
+      return Option::NONE;
+    };
+
+    let mut arrayValue: Hir::HirId = base;
+
+    if (baseIsReference) {
+      let mut derefHirRef: &mut Hir::HirStore = hir;
+      arrayValue = derefHirRef.alloc(Hir::HirNode {
+        kind: Hir::HirKind::Dereference(base),
+        span: span,
+        typeId: arrayType,
+      });
+    }
+
+    let mut sliceTypeStoreRef: &mut Analyzer::TypeStore = typeStore;
+    let sliceType: Analyzer::TypeId = sliceTypeStoreRef.slice(arrayElement);
+    let lengthType: Analyzer::TypeId = Lowering::unsignedInt64Type(typeStore);
+
+    let mut lengthHirRef: &mut Hir::HirStore = hir;
+    let lengthNode: Hir::HirId = lengthHirRef.alloc(Hir::HirNode {
+      kind: Hir::HirKind::Literal(Hir::LiteralValue::UnsignedInt64(arrayLength)),
+      span: span,
+      typeId: lengthType,
+    });
+
+    let mut sliceHirRef: &mut Hir::HirStore = hir;
+    let slice: Hir::HirId = sliceHirRef.alloc(Hir::HirNode {
+      kind: Hir::HirKind::MakeSlice(Hir::HirMakeSlice {
+        data: arrayValue,
+        len: lengthNode,
+        elementType: arrayElement,
+      }),
+      span: span,
+      typeId: sliceType,
+    });
+
+    return Option::SOME(Lowering::FixedArraySlice { slice: slice, sliceType: sliceType });
+  }
+
   /// `array.length()` on a fixed array `T[N]`: the array is viewed as the slice
   /// over it, exactly as for a method of a block over `T[]`, and the call reads
   /// that slice's `len` (`N`), so the receiver is lowered once.
@@ -2858,48 +2923,23 @@ export namespace Lowering {
     memberAccess: &Ast::Expression::MemberAccess,
     baseType: Analyzer::TypeId,
     arrayType: Analyzer::TypeId,
-    arrayElement: Analyzer::TypeId,
   ): Hir::HirId {
     let base: Hir::HirId = Lowering::lowerExpr(defStore, typeStore, symbols, module, output, locals, hir, memberAccess.object);
-    let mut arrayValue: Hir::HirId = base;
 
-    if (Lowering::referenceReferent(defStore, typeStore, baseType).isSome()) {
-      let mut derefHirRef: &mut Hir::HirStore = hir;
-      arrayValue = derefHirRef.alloc(Hir::HirNode {
-        kind: Hir::HirKind::Dereference(base),
-        span: memberAccess.span,
-        typeId: arrayType,
-      });
-    }
+    let Option::SOME(arraySlice) = Lowering::fixedArrayAsSlice(
+      defStore,
+      typeStore,
+      hir,
+      base,
+      Lowering::referenceReferent(defStore, typeStore, baseType).isSome(),
+      arrayType,
+      memberAccess.span,
+    ) else {
+      @panic("lowering: array length call on a receiver that is not a fixed array");
+    };
 
-    let mut arrayLength: u64 = 0;
-    let resolvedArray: Analyzer::Typecheck::AliasResolutionResult = Analyzer::Typecheck::resolveAliasChainChecked(defStore, typeStore, arrayType);
-
-    if (let Option::SOME(Analyzer::Type::FixedArray(_, length)) = typeStore.get(resolvedArray.typeId)) {
-      arrayLength = length;
-    }
-
-    let mut sliceTypeStoreRef: &mut Analyzer::TypeStore = typeStore;
-    let sliceType: Analyzer::TypeId = sliceTypeStoreRef.slice(arrayElement);
+    let slice: Hir::HirId = arraySlice.slice;
     let lengthType: Analyzer::TypeId = Lowering::unsignedInt64Type(typeStore);
-
-    let mut lengthHirRef: &mut Hir::HirStore = hir;
-    let lengthNode: Hir::HirId = lengthHirRef.alloc(Hir::HirNode {
-      kind: Hir::HirKind::Literal(Hir::LiteralValue::UnsignedInt64(arrayLength)),
-      span: memberAccess.span,
-      typeId: lengthType,
-    });
-
-    let mut sliceHirRef: &mut Hir::HirStore = hir;
-    let slice: Hir::HirId = sliceHirRef.alloc(Hir::HirNode {
-      kind: Hir::HirKind::MakeSlice(Hir::HirMakeSlice {
-        data: arrayValue,
-        len: lengthNode,
-        elementType: arrayElement,
-      }),
-      span: memberAccess.span,
-      typeId: sliceType,
-    });
 
     let mut hirRef: &mut Hir::HirStore = hir;
     return hirRef.alloc(Hir::HirNode {
@@ -3003,7 +3043,7 @@ export namespace Lowering {
     }
 
     if (pipedFirstArg.isNone() && memberAccess.member.equals("length")) {
-      if (let Option::SOME(arrayElement) = Analyzer::Typecheck::fixedArrayElementType(defStore, typeStore, receiverType)) {
+      if (Analyzer::Typecheck::fixedArrayElementType(defStore, typeStore, receiverType).isSome()) {
         return Lowering::lowerArrayLengthCall(
           defStore,
           typeStore,
@@ -3016,7 +3056,6 @@ export namespace Lowering {
           memberAccess,
           baseType,
           receiverType,
-          arrayElement,
         );
       }
     }
@@ -3105,47 +3144,21 @@ export namespace Lowering {
 
     // A fixed array `T[N]` reaches a method of a block over `T[]` as the
     // slice over it: its data and its static length.
-    if (let Option::SOME(arrayElement) = Analyzer::Typecheck::fixedArrayElementType(defStore, typeStore, receiverType)) {
-      let mut arrayValue: Hir::HirId = base;
+    if (Analyzer::Typecheck::fixedArrayElementType(defStore, typeStore, receiverType).isSome()) {
+      let Option::SOME(arraySlice) = Lowering::fixedArrayAsSlice(
+        defStore,
+        typeStore,
+        hir,
+        base,
+        receiverIsReference,
+        receiverType,
+        memberAccess.span,
+      ) else {
+        @panic("lowering: method call on a receiver that is not a fixed array");
+      };
 
-      if (receiverIsReference) {
-        let mut arrayDerefRef: &mut Hir::HirStore = hir;
-        arrayValue = arrayDerefRef.alloc(Hir::HirNode {
-          kind: Hir::HirKind::Dereference(base),
-          span: memberAccess.span,
-          typeId: receiverType,
-        });
-      }
-
-      let mut arrayLength: u64 = 0;
-      let resolvedArray: Analyzer::Typecheck::AliasResolutionResult = Analyzer::Typecheck::resolveAliasChainChecked(defStore, typeStore, receiverType);
-
-      if (let Option::SOME(Analyzer::Type::FixedArray(_, length)) = typeStore.get(resolvedArray.typeId)) {
-        arrayLength = length;
-      }
-
-      let mut sliceTypeStoreRef: &mut Analyzer::TypeStore = typeStore;
-      let sliceType: Analyzer::TypeId = sliceTypeStoreRef.slice(arrayElement);
-      let lengthType: Analyzer::TypeId = Lowering::unsignedInt64Type(typeStore);
-
-      let mut lengthHirRef: &mut Hir::HirStore = hir;
-      let lengthNode: Hir::HirId = lengthHirRef.alloc(Hir::HirNode {
-        kind: Hir::HirKind::Literal(Hir::LiteralValue::UnsignedInt64(arrayLength)),
-        span: memberAccess.span,
-        typeId: lengthType,
-      });
-
-      let mut sliceHirRef: &mut Hir::HirStore = hir;
-      receiverValue = sliceHirRef.alloc(Hir::HirNode {
-        kind: Hir::HirKind::MakeSlice(Hir::HirMakeSlice {
-          data: arrayValue,
-          len: lengthNode,
-          elementType: arrayElement,
-        }),
-        span: memberAccess.span,
-        typeId: sliceType,
-      });
-      receiverValueType = sliceType;
+      receiverValue = arraySlice.slice;
+      receiverValueType = arraySlice.sliceType;
       receiverIsReference = false;
     }
 

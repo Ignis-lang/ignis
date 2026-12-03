@@ -403,6 +403,42 @@ export namespace Analyzer {
       public typeArguments: Vector<Analyzer::TypeId>;
     }
 
+    /// How the extension block `block`, whose target is `target`, applies to
+    /// the slice type `receiver`: a block over that very slice
+    /// (`extension char[]`) matches with no arguments, and a generic block over
+    /// a slice (`extension<T> T[]`) matches every slice with `T` standing for
+    /// the element. Typecheck (`extensionsFor`) and monomorphization
+    /// (`Mono::extensionMatches`) both match slice blocks through this, so a
+    /// concrete and a generic block resolve identically in both.
+    function sliceBlockMatch(
+      defStore: &mut Analyzer::DefinitionStore,
+      typeStore: &mut Analyzer::TypeStore,
+      block: Analyzer::DefinitionId,
+      target: Analyzer::TypeId,
+      receiver: Analyzer::TypeId,
+    ): Option<Analyzer::TypeBounds::ExtensionMatch> {
+      if (target.raw() == receiver.raw()) {
+        return Option::SOME(Analyzer::TypeBounds::ExtensionMatch { extension: block, typeArguments: Vector::new<Analyzer::TypeId>() });
+      }
+
+      let Option::SOME(Analyzer::Type::Slice(_)) = typeStore.get(target) else {
+        return Option::NONE;
+      };
+
+      let Option::SOME(Analyzer::Type::Slice(element)) = typeStore.get(receiver) else {
+        return Option::NONE;
+      };
+
+      if (Analyzer::TypeBounds::declaredTypeParams(defStore, block).length() == 0) {
+        return Option::NONE;
+      }
+
+      let mut elementArguments: Vector<Analyzer::TypeId> = Vector::new<Analyzer::TypeId>();
+      elementArguments.push(element);
+
+      return Option::SOME(Analyzer::TypeBounds::ExtensionMatch { extension: block, typeArguments: elementArguments });
+    }
+
     /// Every extension block whose target is `typeId`: the same primitive,
     /// record, enum, instance or slice, or, for a generic block, an instance of
     /// the same declaration, or a slice for `extension<T> T[]`, whose
@@ -467,20 +503,9 @@ export namespace Analyzer {
             extension: *block,
             typeArguments: Vector::new<Analyzer::TypeId>(),
           });
-        } else if (let Option::SOME(element) = sliceElement) {
-          // `extension<T> T[]` stands for the slice of every element type,
-          // `T` being the element.
-          let generic: boolean = Analyzer::TypeBounds::declaredTypeParams(defStore, *block).length() > 0;
-
-          if (generic) {
-            if (let Option::SOME(Analyzer::Type::Slice(_)) = typeStore.get(target)) {
-              let mut elementArguments: Vector<Analyzer::TypeId> = Vector::new<Analyzer::TypeId>();
-              elementArguments.push(element);
-              matches.push(Analyzer::TypeBounds::ExtensionMatch {
-                extension: *block,
-                typeArguments: elementArguments,
-              });
-            }
+        } else if (sliceElement.isSome()) {
+          if (let Option::SOME(sliceMatch) = Analyzer::TypeBounds::sliceBlockMatch(defStore, typeStore, *block, target, wanted)) {
+            matches.push(sliceMatch);
           }
         } else if (let Option::SOME(definition) = instanceDef) {
           let generic: boolean = Analyzer::TypeBounds::declaredTypeParams(defStore, *block).length() > 0;

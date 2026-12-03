@@ -2976,8 +2976,18 @@ export namespace Analyzer {
       // `Self` in an extension block is the type it extends.
       if (let Option::SOME(targetNode) = module.extensionTarget(itemId)) {
         let diagnosticsBefore: u64 = state.diagnostics.length();
-        let target: Analyzer::TypeId = resolveTypeNode(state, defStore, typeStore, symbols, module, &scope, targetNode);
+        let mut target: Analyzer::TypeId = resolveTypeNode(state, defStore, typeStore, symbols, module, &scope, targetNode);
         let targetResolved: boolean = state.diagnostics.length() == diagnosticsBefore;
+
+        // An alias of a slice type is the slice: the block is keyed on the
+        // slice type, as every receiver lookup compares it.
+        if (targetResolved && Analyzer::Binder::namesSliceType(module, targetNode)) {
+          let resolvedTarget: Analyzer::Typecheck::AliasResolutionResult = Analyzer::Typecheck::resolveAliasChainChecked(defStore, typeStore, target);
+
+          if (resolvedTarget.cycleAlias.isNone()) {
+            target = resolvedTarget.typeId;
+          }
+        }
 
         if (targetResolved && Analyzer::Resolver::validExtensionTarget(&*typeStore, &scope, target)) {
           let entry: Analyzer::ExtensionTarget = Analyzer::Resolver::extensionTargetEntry(&*typeStore, target, r.span);

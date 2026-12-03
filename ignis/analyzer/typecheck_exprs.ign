@@ -3033,8 +3033,10 @@ export namespace Analyzer {
       // A fixed array `T[N]` is handed to the method as the slice `T[]` over
       // it, so it finds the blocks over `T[]` and nothing else.
       let mut blockReceiverType: Analyzer::TypeId = receiverType;
+      let mut receiverIsFixedArray: boolean = false;
 
       if (let Option::SOME(arrayElement) = Analyzer::Typecheck::fixedArrayElementType(defStore, typeStore, receiverType)) {
+        receiverIsFixedArray = true;
         let mut typeStoreRef: &mut Analyzer::TypeStore = typeStore;
         blockReceiverType = typeStoreRef.slice(arrayElement);
       }
@@ -3082,7 +3084,7 @@ export namespace Analyzer {
         return Option::NONE;
       }
 
-      if (!throughExtensionBlock && blockReceiverType.raw() != receiverType.raw()) {
+      if (!throughExtensionBlock && receiverIsFixedArray) {
         let arrayName: String = typeStore.nameOfResolved(receiverType, &*defStore, &*symbols);
         Analyzer::Typecheck::emitFieldNotFound(state, ma.span, ma.member.toStr(), arrayName.toStr(), "a fixed array has the methods of an extension block over a slice type");
         return Option::NONE;
@@ -3220,7 +3222,7 @@ export namespace Analyzer {
       }
 
       if (info.selfMutable) {
-        if (throughExtensionBlock && blockReceiverType.raw() != receiverType.raw()) {
+        if (throughExtensionBlock && receiverIsFixedArray) {
           Analyzer::Typecheck::emitMutatingMethodOnImmutable(state, module, ma, "a fixed array is handed to the method as a read-only slice over it");
           return Option::NONE;
         }
@@ -3251,6 +3253,17 @@ export namespace Analyzer {
         Analyzer::Typecheck::emitUnsupported(state, ma.span, "calls through non-function definitions");
         return Option::NONE;
       };
+
+      // The slice handed to the method points into the array, so a result that
+      // borrows from the receiver would outlive a temporary array.
+      if (throughExtensionBlock && receiverIsFixedArray) {
+        if (Analyzer::Typecheck::isTemporaryReceiver(module, ma.object) && Analyzer::Typecheck::typeBorrowsFromReceiver(typeStore, signature.returnType, 0)) {
+          let arrayName: String = typeStore.nameOfResolved(receiverType, &*defStore, &*symbols);
+          let message: String = `cannot call '${ma.member.toStr()}' on a temporary ${arrayName.toStr()}: its result is a reference into the array, which ends with the statement; assign the array to a variable first`;
+          Analyzer::Typecheck::emitDiagnostic(state, ma.span, DiagnosticCode::EXTENSION_METHOD_ON_TEMPORARY, message.toStr());
+          return Option::NONE;
+        }
+      }
 
       let mut paramTypes: Vector<Analyzer::TypeId> = Vector::new<Analyzer::TypeId>();
       let mut paramIndex: u64 = 1;
@@ -4322,6 +4335,67 @@ export namespace Analyzer {
       }
 
       return Option::NONE;
+    }
+
+    /// Whether the receiver expression `exprId` is a value no binding holds, a
+    /// call or a literal, rather than a place: a name, a field, an element or a
+    /// dereference, through any parentheses.
+    function isTemporaryReceiver(module: &Ast::Module, exprId: Ast::ExpressionId): boolean {
+      let Option::SOME(expr) = module.expressions.get(exprId) else {
+        return false;
+      };
+
+      return match (expr) {
+        Ast::Expression::Node::Grouped(grouped) -> Analyzer::Typecheck::isTemporaryReceiver(module, grouped.expression),
+        Ast::Expression::Node::Call(_) -> true,
+        Ast::Expression::Node::Vector(_) -> true,
+        Ast::Expression::Node::Literal(_) -> true,
+        _ -> false,
+      };
+    }
+
+    /// Whether a method result of type `typeId` can hold a reference or slice
+    /// into its receiver: a reference, a slice, or a generic instance over one
+    /// (`Option<&T>`).
+    function typeBorrowsFromReceiver(
+      typeStore: &Analyzer::TypeStore,
+      typeId: Analyzer::TypeId,
+      depth: u64
+    ): boolean {
+      if (depth > 8) {
+        return false;
+      }
+
+      let Option::SOME(node) = typeStore.get(typeId) else {
+        return false;
+      };
+
+      return match (node) {
+        Analyzer::Type::Reference(_) -> true,
+        Analyzer::Type::Slice(_) -> true,
+        Analyzer::Type::Instance(instance) -> Analyzer::Typecheck::anyTypeBorrowsFromReceiver(typeStore, &instance.typeArguments, depth + 1),
+        _ -> false,
+      };
+    }
+
+    function anyTypeBorrowsFromReceiver(
+      typeStore: &Analyzer::TypeStore,
+      typeIds: &Vector<Analyzer::TypeId>,
+      depth: u64
+    ): boolean {
+      let mut index: u64 = 0;
+
+      while (index < typeIds.length()) {
+        if (let Option::SOME(typeId) = typeIds.get(index)) {
+          if (Analyzer::Typecheck::typeBorrowsFromReceiver(typeStore, *typeId, depth)) {
+            return true;
+          }
+        }
+
+        index += 1;
+      }
+
+      return false;
     }
 
     /// Typecheck `value.name(args)` against an `@extension` function, which

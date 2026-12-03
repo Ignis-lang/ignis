@@ -2104,14 +2104,9 @@ export namespace Mono {
       let mut targetGeneric: boolean = false;
       let mut concreteInstanceTarget: boolean = false;
 
-      // `extension<T> T[]` stands for every slice, `T` being its element.
-      if (let Option::SOME(Analyzer::Type::Slice(_)) = typeStore.get(target)) {
-        if (Analyzer::TypeBounds::declaredTypeParams(defStore, *block).length() > 0) {
-          if (let Option::SOME(Analyzer::Type::Slice(element)) = typeStore.get(baseType)) {
-            let mut elementArguments: Vector<Analyzer::TypeId> = Vector::new<Analyzer::TypeId>();
-            elementArguments.push(element);
-            matches.push(Analyzer::TypeBounds::ExtensionMatch { extension: *block, typeArguments: elementArguments });
-          }
+      if (let Option::SOME(Analyzer::Type::Slice(_)) = typeStore.get(baseType)) {
+        if (let Option::SOME(sliceMatch) = Analyzer::TypeBounds::sliceBlockMatch(defStore, typeStore, *block, target, baseType)) {
+          matches.push(sliceMatch);
         }
 
         index += 1;

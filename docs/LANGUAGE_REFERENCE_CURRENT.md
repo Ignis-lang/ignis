@@ -207,7 +207,7 @@ function sum(bytes: u8[]): u64 {
 view, so there is no mutable form, and a fixed array has no `asPtr()`. Neither takes arguments,
 and they win over any extension method of the same name. Other methods come from extension
 blocks over slices (`extension<T: Eq> T[] { ... }`, see 4.8); a call on a fixed array `T[N]`
-reaches them through the array's slice. The receiver is evaluated once.
+reaches them through the array's slice, except that a method returning a reference into its receiver (`&T`, `Option<&T>`) is rejected on a temporary array such as a call result (A0139). The receiver is evaluated once.
 
 For practical guidance on when to use fixed-size arrays versus `std::vector::Vector<T>`, and how they relate to `String`, `HashMap`, and `HashSet`, see `docs/STDLIB_DATA_STRUCTURES.md`.
 

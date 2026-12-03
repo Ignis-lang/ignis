@@ -1,0 +1,46 @@
+// e2e: std
+// Writing a non-Copy value through a call-rooted target with no conflicting
+// borrow compiles and drops each value exactly once: `*slot.valueRef() = s`,
+// `holder.itemRef() = v`. (`make().field = s` is rejected by the
+// language: a field of an rvalue is not a place.)
+import Io from "std::io";
+
+@implements(Drop)
+record Tracked {
+  public id: i32;
+
+  drop(&mut self): void {
+    Io::println(`drop ${self.id}`.toStr());
+  }
+}
+
+record Slot {
+  public value: String;
+
+  public valueRef(&mut self): &mut String {
+    return &mut self.value;
+  }
+}
+
+record Holder {
+  public item: Tracked;
+
+  public itemRef(&mut self): &mut Tracked {
+    return &mut self.item;
+  }
+}
+
+function main(): i32 {
+  let mut slot: Slot = Slot { value: String::create("first") };
+  *slot.valueRef() = String::create("second-long-string");
+
+  let mut holder: Holder = Holder { item: Tracked { id: 1 } };
+  holder.itemRef() = Tracked { id: 2 };
+
+  if (slot.value.length() != 18) {
+    return 1;
+  }
+
+  Io::println("end");
+  return 0;
+}

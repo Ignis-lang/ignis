@@ -1,0 +1,33 @@
+// e2e: err
+// A method of a block over a slice that returns a reference into its receiver
+// cannot be called on a fixed array that is a temporary: the reference would
+// point into a value that ends with the statement.
+function makeArray(): i32[3] {
+  return [4, 5, 6];
+}
+
+extension<T> T[] {
+  first(&self): &T {
+    let items: T[] = *self;
+    return &items[0];
+  }
+
+  maybe(&self, index: u64): Option<&T> {
+    let items: T[] = *self;
+    return Option::SOME(&items[index]);
+  }
+
+  size(&self): u64 {
+    let items: T[] = *self;
+    return items.length();
+  }
+}
+
+function main(): i32 {
+  let a: &i32 = makeArray().first();
+  let b: Option<&i32> = makeArray().maybe(1);
+  let c: u64 = makeArray().size();
+  let local: i32[3] = makeArray();
+  let d: &i32 = local.first();
+  return 0;
+}
