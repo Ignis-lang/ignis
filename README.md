@@ -47,16 +47,25 @@ curl -fsSL https://raw.githubusercontent.com/Ignis-lang/ignis/main/scripts/insta
 ```
 
 The installer puts the compiler at `<prefix>/bin/ignis` and the standard library
-at `<prefix>/share/ignis/std`; the compiler finds that directory by itself. It
-also appends one marked block (`# >>> ignis >>>` ... `# <<< ignis <<<`) to your
-shell profile (`~/.bashrc`, `~/.zshrc`, `~/.config/fish/conf.d/ignis.fish`, or
-`~/.profile`, chosen from `$SHELL`) that exports `IGNIS_STD_PATH` and adds
-`<prefix>/bin` to `PATH`. Re-running replaces the block. Pass `--no-modify-path`
-to skip the edit and print the lines instead, or `--dry-run` to see what would
-change. Open a new shell afterwards. When run as root through sudo (for example
-`curl ... | sudo bash`), the installer does not edit any profile: it prints the
-lines for you to add to your own. It also leaves a profile with an unbalanced
-marker untouched and prints the lines instead.
+at `<prefix>/share/ignis/std`. The compiler finds that directory by itself, next
+to its binary, so it works without any profile edit. By default the installer
+also appends one marked block per prefix (`# >>> ignis [<prefix>] >>>` ...
+`# <<< ignis [<prefix>] <<<`) to your shell profile that exports `IGNIS_STD_PATH`
+and `IGNIS_HOME` (`<prefix>/share/ignis`) and adds `<prefix>/bin` to `PATH`. The
+profile is chosen from `$SHELL`: for bash, `~/.bashrc` and the login file bash
+reads (the first of `~/.bash_profile`, `~/.bash_login`, `~/.profile`, created as
+`~/.profile` when none exists); for zsh, `$ZDOTDIR/.zshrc` (or `~/.zshrc`); for
+fish, `~/.config/fish/conf.d/ignis.fish`; otherwise `~/.profile`. Re-running
+replaces that prefix's block only; installing a second prefix adds a second
+block, and the later block's `IGNIS_STD_PATH` and `IGNIS_HOME` win in a shell.
+Pass `--no-modify-path` to skip the edit and print the lines instead, or
+`--dry-run` to see what would change. Open a new shell afterwards. When run as
+root through sudo (for example `curl ... | sudo bash`), the installer does not
+edit any profile: it prints the lines for you to add to your own. It also leaves
+a profile with an unbalanced marker, a profile owned by another user (for
+example one named by `IGNIS_PROFILE_FILE` while running as root) and a profile
+it cannot write untouched, and prints the lines instead. A `--prefix` containing
+a newline or carriage return is rejected.
 
 ### Build from Source
 
@@ -111,7 +120,7 @@ nix-build -A package
 
 ### Uninstall
 
-The uninstaller also removes the profile block (not under sudo, where it prints a note instead).
+The uninstaller also removes the profile block of that prefix (blocks of other prefixes stay; not under sudo, where it prints a note instead).
 
 ```bash
 # Uninstall from /usr/local

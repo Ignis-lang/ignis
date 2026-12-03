@@ -35,10 +35,9 @@ PREFIX="$DEFAULT_PREFIX"
 VERSION="latest"
 BUILD_FROM_SOURCE=false
 MODIFY_PATH=true
-PROFILE_UPDATED=""
+PROFILE_UPDATED=()
+PROFILE_SKIPPED=()
 PROFILE_STATE=""
-PROFILE_START_MARK="# >>> ignis >>>"
-PROFILE_END_MARK="# <<< ignis <<<"
 
 info() { echo -e "${GREEN}[INFO]${NC} $1" >&2; }
 warn() { echo -e "${YELLOW}[WARN]${NC} $1" >&2; }
@@ -63,12 +62,16 @@ OPTIONS:
 ENVIRONMENT:
   IGNIS_INSTALL_PACKAGE_DIR  Install from this extracted package directory
                              (holding 'ignis' and 'std/') instead of downloading
-  IGNIS_PROFILE_FILE         Shell profile file to edit (default: ~/.bashrc, the zsh
-                             .zshrc, ~/.config/fish/conf.d/ignis.fish or ~/.profile,
-                             chosen from \$SHELL)
+  IGNIS_PROFILE_FILE         Shell profile file to edit (default, chosen from \$SHELL:
+                             bash ~/.bashrc and its login file, the first of
+                             ~/.bash_profile, ~/.bash_login, ~/.profile; zsh
+                             \$ZDOTDIR/.zshrc; fish ~/.config/fish/conf.d/ignis.fish;
+                             otherwise ~/.profile)
 
-By default the installer appends one marked block to your shell profile that
-exports IGNIS_STD_PATH and puts PREFIX/bin on PATH; re-running replaces it.
+By default the installer appends one marked block per prefix to your shell
+profile that exports IGNIS_STD_PATH and IGNIS_HOME and puts PREFIX/bin on PATH;
+re-running replaces that prefix's block, another prefix's block is kept. The
+compiler also finds the std next to its binary without any profile.
 
 EXAMPLES:
   # Install latest release to /usr/local
@@ -114,6 +117,11 @@ while [[ $# -gt 0 ]]; do
       ;;
   esac
 done
+
+if [[ "$PREFIX" == *$'\n'* ]] || [[ "$PREFIX" == *$'\r'* ]]; then
+  error "The prefix must not contain a newline or carriage return"
+  exit 1
+fi
 
 normalize_version() {
   local input="$1"
@@ -435,37 +443,64 @@ install_files() {
   fi
 }
 
-# The profile file the installer edits, and the shell flavor of its content
-# ("fish" or "posix"). IGNIS_PROFILE_FILE overrides the file only.
+# The profile files the installer edits (PROFILE_FILES) and the shell flavor of
+# their content ("fish" or "posix"). IGNIS_PROFILE_FILE overrides the files.
+# A bash login shell reads the first of ~/.bash_profile, ~/.bash_login and
+# ~/.profile instead of ~/.bashrc, so bash gets the block in both.
 detect_profile() {
   local shell_name
   shell_name="$(basename "${SHELL:-}")"
   PROFILE_FLAVOR="posix"
-  # Only the installer's own conf.d/ignis.fish is written or deleted whole;
-  # any other profile gets just its marked block replaced or removed.
-  PROFILE_OWNED="false"
+  # Only the installer's own conf.d/ignis.fish is deleted by the uninstaller
+  # once it holds no other block.
+  PROFILE_OWNED_FILE=""
 
   case "$shell_name" in
-    bash) PROFILE_FILE="$HOME/.bashrc" ;;
-    zsh) PROFILE_FILE="${ZDOTDIR:-$HOME}/.zshrc" ;;
-    fish)
-      PROFILE_FILE="$HOME/.config/fish/conf.d/ignis.fish"
-      PROFILE_FLAVOR="fish"
-      PROFILE_OWNED="true"
+    bash)
+      local login_file="$HOME/.profile" candidate
+      for candidate in "$HOME/.bash_profile" "$HOME/.bash_login" "$HOME/.profile"; do
+        if [[ -e "$candidate" ]]; then
+          login_file="$candidate"
+          break
+        fi
+      done
+      PROFILE_FILES=("$HOME/.bashrc" "$login_file")
       ;;
-    *) PROFILE_FILE="$HOME/.profile" ;;
+    zsh) PROFILE_FILES=("${ZDOTDIR:-$HOME}/.zshrc") ;;
+    fish)
+      PROFILE_FILES=("$HOME/.config/fish/conf.d/ignis.fish")
+      PROFILE_FLAVOR="fish"
+      PROFILE_OWNED_FILE="$HOME/.config/fish/conf.d/ignis.fish"
+      ;;
+    *) PROFILE_FILES=("$HOME/.profile") ;;
   esac
 
   if [[ -n "${IGNIS_PROFILE_FILE:-}" ]]; then
-    PROFILE_FILE="$IGNIS_PROFILE_FILE"
-    PROFILE_OWNED="false"
+    PROFILE_FILES=("$IGNIS_PROFILE_FILE")
+    PROFILE_OWNED_FILE=""
   fi
+}
+
+# Fails when the profile (or, for a file that does not exist yet and a root
+# user, its directory) belongs to another user: replacing it would hand the
+# file to the installing user, e.g. root through IGNIS_PROFILE_FILE.
+profile_owner_ok() {
+  local real owner
+  real="$(readlink -f -- "$1" 2>/dev/null)" || real="$1"
+  [[ -n "$real" ]] || real="$1"
+  if [[ ! -e "$real" ]]; then
+    [[ ${EUID:-$(id -u)} -eq 0 ]] || return 0
+    real="$(dirname -- "$real")"
+    [[ -e "$real" ]] || return 0
+  fi
+  owner="$(ls -nd -- "$real" | awk '{print $3}')"
+  [[ -z "$owner" || "$owner" == "$(id -u)" ]]
 }
 
 # Replaces the profile with the content of $2 without truncating it in place:
 # the new text is written next to the real file (a symlinked profile keeps its
-# link), takes the old file's mode, and is renamed over it. A failed write
-# leaves the original profile untouched.
+# link), starts as a copy of the old file so it keeps its mode (and owner, for
+# root), and is renamed over it. A failed step leaves the original untouched.
 write_profile_atomically() {
   local target="$1"
   local content_file="$2"
@@ -475,12 +510,13 @@ write_profile_atomically() {
 
   local tmp
   tmp="$(mktemp "$(dirname -- "$real")/.ignis-profile.XXXXXX")" || return 1
-  if ! cat "$content_file" > "$tmp"; then
+  if [[ -e "$real" ]] && ! cp -p -- "$real" "$tmp"; then
     rm -f "$tmp"
     return 1
   fi
-  if [[ -e "$real" ]]; then
-    chmod --reference="$real" "$tmp" 2>/dev/null || true
+  if ! cat "$content_file" > "$tmp"; then
+    rm -f "$tmp"
+    return 1
   fi
   if ! mv -f -- "$tmp" "$real"; then
     rm -f "$tmp"
@@ -488,30 +524,61 @@ write_profile_atomically() {
   fi
 }
 
+# One block per install prefix: the markers name the prefix, so installing a
+# second prefix adds a block and uninstalling one prefix removes only its own.
+profile_start_mark() { echo "# >>> ignis [$PREFIX] >>>"; }
+profile_end_mark() { echo "# <<< ignis [$PREFIX] <<<"; }
+
 profile_block() {
   local bin_dir="$PREFIX/bin"
+  local home_dir="$PREFIX/share/ignis"
   local std_dir="$PREFIX/share/ignis/std"
 
-  echo "$PROFILE_START_MARK"
+  profile_start_mark
   if [[ "$PROFILE_FLAVOR" == "fish" ]]; then
     echo "set -gx IGNIS_STD_PATH \"$std_dir\""
+    echo "set -gx IGNIS_HOME \"$home_dir\""
     echo "fish_add_path \"$bin_dir\""
   else
     echo "export IGNIS_STD_PATH=\"$std_dir\""
+    echo "export IGNIS_HOME=\"$home_dir\""
     echo "case \":\$PATH:\" in *\":$bin_dir:\"*) ;; *) export PATH=\"$bin_dir:\$PATH\" ;; esac"
   fi
-  echo "$PROFILE_END_MARK"
+  profile_end_mark
 }
 
-# Print $1 without any marked ignis block (and the blank lines before it).
+# Print $1 without this prefix's block (and the blank lines before it). A block
+# with the previous installer's unprefixed markers counts as this prefix's when
+# its IGNIS_STD_PATH names this prefix; any other block is kept.
 strip_profile_block() {
-  awk -v start="$PROFILE_START_MARK" -v end="$PROFILE_END_MARK" '
+  IGNIS_AWK_START="$(profile_start_mark)" \
+    IGNIS_AWK_STD_POSIX="export IGNIS_STD_PATH=\"$PREFIX/share/ignis/std\"" \
+    IGNIS_AWK_STD_FISH="set -gx IGNIS_STD_PATH \"$PREFIX/share/ignis/std\"" \
+    awk '
+    function is_end(line) {
+      return line == "# <<< ignis <<<" || (index(line, "# <<< ignis [") == 1 && substr(line, length(line) - 4) == "] <<<")
+    }
+    function flush_pending(   i) { for (i = 0; i < pending; i++) print ""; pending = 0 }
+    BEGIN {
+      start = ENVIRON["IGNIS_AWK_START"]
+      std_posix = ENVIRON["IGNIS_AWK_STD_POSIX"]
+      std_fish = ENVIRON["IGNIS_AWK_STD_FISH"]
+    }
+    buffering {
+      buffer = buffer $0 "\n"
+      if ($0 == std_posix || $0 == std_fish) ours = 1
+      if (is_end($0)) {
+        buffering = 0
+        if (ours) { pending = 0 } else { flush_pending(); printf "%s", buffer }
+      }
+      next
+    }
     $0 == start { skip = 1; pending = 0; next }
-    skip && $0 == end { skip = 0; next }
-    skip { next }
+    skip { if (is_end($0)) skip = 0; next }
+    $0 == "# >>> ignis >>>" { buffering = 1; ours = 0; buffer = $0 "\n"; next }
     $0 == "" { pending++; next }
-    { for (i = 0; i < pending; i++) print ""; pending = 0; print }
-    END { for (i = 0; i < pending; i++) print "" }
+    { flush_pending(); print }
+    END { if (buffering) printf "%s", buffer; flush_pending() }
   ' "$1"
 }
 
@@ -521,24 +588,76 @@ print_manual_profile_lines() {
 }
 
 # Succeeds when $1 has no ignis markers or every start marker is followed by
-# its end marker. An unbalanced file is never rewritten: stripping it would
+# an end marker. An unbalanced file is never rewritten: stripping it would
 # delete everything after a stray start marker.
 profile_markers_balanced() {
-  awk -v start="$PROFILE_START_MARK" -v end="$PROFILE_END_MARK" '
-    $0 == start { if (open) bad = 1; open = 1; next }
-    $0 == end { if (!open) bad = 1; open = 0; next }
+  awk '
+    function is_start(line) {
+      return line == "# >>> ignis >>>" || (index(line, "# >>> ignis [") == 1 && substr(line, length(line) - 4) == "] >>>")
+    }
+    function is_end(line) {
+      return line == "# <<< ignis <<<" || (index(line, "# <<< ignis [") == 1 && substr(line, length(line) - 4) == "] <<<")
+    }
+    is_start($0) { if (open) bad = 1; open = 1; next }
+    is_end($0) { if (!open) bad = 1; open = 0; next }
     END { exit (bad || open) ? 1 : 0 }
   ' "$1"
 }
 
-# Sets PROFILE_STATE to "updated", "manual" (the user adds the lines) or
-# "unsafe" (the prefix cannot be quoted safely, nothing is printed or written).
+# Writes this prefix's block into profile $1 (replacing its previous block).
+# On success appends to PROFILE_UPDATED; when the file cannot be edited safely
+# it warns and appends to PROFILE_SKIPPED, never aborting the install.
+update_profile_file() {
+  local file="$1"
+
+  if ! profile_owner_ok "$file"; then
+    warn "$file is owned by another user: not editing it (the installer will not change its owner)"
+    PROFILE_SKIPPED+=("$file")
+    return 0
+  fi
+
+  if [[ -f "$file" ]] && ! profile_markers_balanced "$file"; then
+    warn "$file has an unbalanced ignis marker: not editing it"
+    PROFILE_SKIPPED+=("$file")
+    return 0
+  fi
+
+  if ! mkdir -p "$(dirname -- "$file")" 2>/dev/null; then
+    warn "Could not update $file; it was left unchanged"
+    PROFILE_SKIPPED+=("$file")
+    return 0
+  fi
+
+  local tmp_profile
+  tmp_profile="$(mktemp)"
+  if [[ -f "$file" ]]; then
+    strip_profile_block "$file" > "$tmp_profile"
+  fi
+  if [[ -s "$tmp_profile" ]]; then
+    echo >> "$tmp_profile"
+  fi
+  profile_block >> "$tmp_profile"
+  if ! write_profile_atomically "$file" "$tmp_profile"; then
+    rm -f "$tmp_profile"
+    warn "Could not update $file; it was left unchanged"
+    PROFILE_SKIPPED+=("$file")
+    return 0
+  fi
+  rm -f "$tmp_profile"
+  PROFILE_UPDATED+=("$file")
+}
+
+# Sets PROFILE_STATE to "updated" (every profile written), "manual" (the user
+# adds the lines, at least for some profile) or "unsafe" (the prefix cannot be
+# quoted safely, nothing is printed or written).
 update_profile() {
   detect_profile
+  PROFILE_UPDATED=()
+  PROFILE_SKIPPED=()
 
   if [[ "$PREFIX" == *[\"\$\`\\]* ]]; then
     warn "The prefix contains \", \$, \` or \\: not editing the shell profile"
-    warn "Set IGNIS_STD_PATH and PATH yourself, or install under a plainer prefix"
+    warn "Set IGNIS_STD_PATH, IGNIS_HOME and PATH yourself, or install under a plainer prefix"
     PROFILE_STATE="unsafe"
     return 0
   fi
@@ -547,9 +666,6 @@ update_profile() {
     PROFILE_STATE="manual"
   elif [[ -z "${IGNIS_PROFILE_FILE:-}" ]] && [[ ${EUID:-$(id -u)} -eq 0 ]] && [[ -n "${SUDO_USER:-}" ]]; then
     warn "Running as root through sudo: not editing root's shell profile"
-    PROFILE_STATE="manual"
-  elif [[ "$PROFILE_OWNED" != "true" ]] && [[ -f "$PROFILE_FILE" ]] && ! profile_markers_balanced "$PROFILE_FILE"; then
-    warn "$PROFILE_FILE has an unbalanced '$PROFILE_START_MARK' / '$PROFILE_END_MARK' marker: not editing it"
     PROFILE_STATE="manual"
   fi
 
@@ -561,35 +677,24 @@ update_profile() {
   fi
 
   if [[ "$DRY_RUN" == "true" ]]; then
-    echo "[DRY-RUN] write to $PROFILE_FILE:"
-    profile_block | sed 's/^/[DRY-RUN]   /'
+    local dry_file
+    for dry_file in "${PROFILE_FILES[@]}"; do
+      echo "[DRY-RUN] write to $dry_file:"
+      profile_block | sed 's/^/[DRY-RUN]   /'
+    done
     return 0
   fi
 
-  mkdir -p "$(dirname "$PROFILE_FILE")"
+  local file
+  for file in "${PROFILE_FILES[@]}"; do
+    update_profile_file "$file"
+  done
 
-  if [[ "$PROFILE_OWNED" == "true" ]]; then
-    profile_block > "$PROFILE_FILE"
+  if [[ ${#PROFILE_SKIPPED[@]} -gt 0 ]]; then
+    PROFILE_STATE="manual"
   else
-    local tmp_profile
-    tmp_profile="$(mktemp)"
-    if [[ -f "$PROFILE_FILE" ]]; then
-      strip_profile_block "$PROFILE_FILE" > "$tmp_profile"
-    fi
-    if [[ -s "$tmp_profile" ]]; then
-      echo >> "$tmp_profile"
-    fi
-    profile_block >> "$tmp_profile"
-    if ! write_profile_atomically "$PROFILE_FILE" "$tmp_profile"; then
-      rm -f "$tmp_profile"
-      warn "Could not update $PROFILE_FILE; it was left unchanged"
-      PROFILE_STATE="manual"
-      return 0
-    fi
-    rm -f "$tmp_profile"
+    PROFILE_STATE="updated"
   fi
-
-  PROFILE_STATE="updated"
 }
 
 # The binary `scripts/bootstrap.sh stage2` writes in a local checkout.
@@ -611,11 +716,12 @@ print_success() {
   info "Ignis installed successfully"
   echo
 
-  if [[ "$PROFILE_STATE" == "updated" ]]; then
-    info "Updated $PROFILE_FILE (IGNIS_STD_PATH and PATH)"
-    echo "Open a new shell or run: source $PROFILE_FILE"
+  if [[ ${#PROFILE_UPDATED[@]} -gt 0 ]]; then
+    info "Updated ${PROFILE_UPDATED[*]} (IGNIS_STD_PATH, IGNIS_HOME and PATH)"
+    echo "Open a new shell or run: source ${PROFILE_UPDATED[0]}"
     echo
-  elif [[ "$PROFILE_STATE" == "manual" ]]; then
+  fi
+  if [[ "$PROFILE_STATE" == "manual" ]]; then
     print_manual_profile_lines
     echo
   fi

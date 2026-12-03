@@ -22,8 +22,6 @@ fi
 DRY_RUN=false
 FORCE=false
 PREFIX="$DEFAULT_PREFIX"
-PROFILE_START_MARK="# >>> ignis >>>"
-PROFILE_END_MARK="# <<< ignis <<<"
 
 info() { echo -e "${GREEN}[INFO]${NC} $1" >&2; }
 warn() { echo -e "${YELLOW}[WARN]${NC} $1" >&2; }
@@ -42,8 +40,9 @@ OPTIONS:
   --dry-run       Show what would be removed without changing files
   --help          Show this help message
 
-Also removes the marked ignis block from your shell profile (IGNIS_PROFILE_FILE
-overrides the file, otherwise it is chosen from \$SHELL like the installer does).
+Also removes the marked ignis block of this prefix from your shell profile
+(blocks of other prefixes stay). IGNIS_PROFILE_FILE overrides the file,
+otherwise it is chosen from \$SHELL like the installer does.
 EOF
   exit 1
 }
@@ -71,6 +70,11 @@ while [[ $# -gt 0 ]]; do
       ;;
   esac
 done
+
+if [[ "$PREFIX" == *$'\n'* ]] || [[ "$PREFIX" == *$'\r'* ]]; then
+  error "The prefix must not contain a newline or carriage return"
+  exit 1
+fi
 
 check_prefix_writable() {
   if [[ "$DRY_RUN" == "true" ]]; then
@@ -132,44 +136,112 @@ rmdir_safe() {
   fi
 }
 
-# Same profile detection as install.sh.
+# Same profile detection as install.sh, except that bash scans every file the
+# installer may have written (~/.bashrc and any of the login files), since which
+# login file was chosen depends on what existed at install time.
 detect_profile() {
   local shell_name
   shell_name="$(basename "${SHELL:-}")"
   PROFILE_FLAVOR="posix"
-  # Only the installer's own conf.d/ignis.fish is written or deleted whole;
-  # any other profile gets just its marked block replaced or removed.
-  PROFILE_OWNED="false"
+  # Only the installer's own conf.d/ignis.fish is deleted once it holds no
+  # other block.
+  PROFILE_OWNED_FILE=""
 
   case "$shell_name" in
-    bash) PROFILE_FILE="$HOME/.bashrc" ;;
-    zsh) PROFILE_FILE="${ZDOTDIR:-$HOME}/.zshrc" ;;
+    bash) PROFILE_FILES=("$HOME/.bashrc" "$HOME/.bash_profile" "$HOME/.bash_login" "$HOME/.profile") ;;
+    zsh) PROFILE_FILES=("${ZDOTDIR:-$HOME}/.zshrc") ;;
     fish)
-      PROFILE_FILE="$HOME/.config/fish/conf.d/ignis.fish"
+      PROFILE_FILES=("$HOME/.config/fish/conf.d/ignis.fish")
       PROFILE_FLAVOR="fish"
-      PROFILE_OWNED="true"
+      PROFILE_OWNED_FILE="$HOME/.config/fish/conf.d/ignis.fish"
       ;;
-    *) PROFILE_FILE="$HOME/.profile" ;;
+    *) PROFILE_FILES=("$HOME/.profile") ;;
   esac
 
   if [[ -n "${IGNIS_PROFILE_FILE:-}" ]]; then
-    PROFILE_FILE="$IGNIS_PROFILE_FILE"
-    PROFILE_OWNED="false"
+    PROFILE_FILES=("$IGNIS_PROFILE_FILE")
+    PROFILE_OWNED_FILE=""
   fi
 }
 
+# Fails when the profile belongs to another user: replacing it would hand the
+# file to the user running the uninstaller, e.g. root through IGNIS_PROFILE_FILE.
+profile_owner_ok() {
+  local real owner
+  real="$(readlink -f -- "$1" 2>/dev/null)" || real="$1"
+  [[ -n "$real" ]] || real="$1"
+  [[ -e "$real" ]] || return 0
+  owner="$(ls -nd -- "$real" | awk '{print $3}')"
+  [[ -z "$owner" || "$owner" == "$(id -u)" ]]
+}
+
+profile_start_mark() { echo "# >>> ignis [$PREFIX] >>>"; }
+
+# Print $1 without this prefix's block (and the blank lines before it); the
+# exit status is 0 when such a block was found and 3 when not. A block with the
+# previous installer's unprefixed markers counts as this prefix's when its
+# IGNIS_STD_PATH names this prefix; any other block is kept.
+strip_profile_block() {
+  IGNIS_AWK_START="$(profile_start_mark)" \
+    IGNIS_AWK_STD_POSIX="export IGNIS_STD_PATH=\"$PREFIX/share/ignis/std\"" \
+    IGNIS_AWK_STD_FISH="set -gx IGNIS_STD_PATH \"$PREFIX/share/ignis/std\"" \
+    awk '
+    function is_end(line) {
+      return line == "# <<< ignis <<<" || (index(line, "# <<< ignis [") == 1 && substr(line, length(line) - 4) == "] <<<")
+    }
+    function flush_pending(   i) { for (i = 0; i < pending; i++) print ""; pending = 0 }
+    BEGIN {
+      start = ENVIRON["IGNIS_AWK_START"]
+      std_posix = ENVIRON["IGNIS_AWK_STD_POSIX"]
+      std_fish = ENVIRON["IGNIS_AWK_STD_FISH"]
+    }
+    buffering {
+      buffer = buffer $0 "\n"
+      if ($0 == std_posix || $0 == std_fish) ours = 1
+      if (is_end($0)) {
+        buffering = 0
+        if (ours) { found = 1; pending = 0 } else { flush_pending(); printf "%s", buffer }
+      }
+      next
+    }
+    $0 == start { skip = 1; found = 1; pending = 0; next }
+    skip { if (is_end($0)) skip = 0; next }
+    $0 == "# >>> ignis >>>" { buffering = 1; ours = 0; buffer = $0 "\n"; next }
+    $0 == "" { pending++; next }
+    { flush_pending(); print }
+    END { if (buffering) printf "%s", buffer; flush_pending(); exit found ? 0 : 3 }
+  ' "$1"
+}
+
 profile_markers_balanced() {
-  awk -v start="$PROFILE_START_MARK" -v end="$PROFILE_END_MARK" '
-    $0 == start { if (open) bad = 1; open = 1; next }
-    $0 == end { if (!open) bad = 1; open = 0; next }
+  awk '
+    function is_start(line) {
+      return line == "# >>> ignis >>>" || (index(line, "# >>> ignis [") == 1 && substr(line, length(line) - 4) == "] >>>")
+    }
+    function is_end(line) {
+      return line == "# <<< ignis <<<" || (index(line, "# <<< ignis [") == 1 && substr(line, length(line) - 4) == "] <<<")
+    }
+    is_start($0) { if (open) bad = 1; open = 1; next }
+    is_end($0) { if (!open) bad = 1; open = 0; next }
     END { exit (bad || open) ? 1 : 0 }
   ' "$1"
 }
 
-# Whether the profile holds an ignis block we would act on.
+# Whether profile $1 holds this prefix's block.
 profile_has_block() {
+  [[ -f "$1" ]] && strip_profile_block "$1" >/dev/null
+}
+
+# Profiles (of PROFILE_FILES) that hold this prefix's block, in PROFILE_WITH_BLOCK.
+find_profile_blocks() {
   detect_profile
-  [[ -f "$PROFILE_FILE" ]] && grep -qxF "$PROFILE_START_MARK" "$PROFILE_FILE"
+  PROFILE_WITH_BLOCK=()
+  local file
+  for file in "${PROFILE_FILES[@]}"; do
+    if profile_has_block "$file"; then
+      PROFILE_WITH_BLOCK+=("$file")
+    fi
+  done
 }
 
 # Running as root through sudo: root's profile is not the user's, never edited.
@@ -179,8 +251,8 @@ profile_skipped_for_sudo() {
 
 # Replaces the profile with the content of $2 without truncating it in place:
 # the new text is written next to the real file (a symlinked profile keeps its
-# link), takes the old file's mode, and is renamed over it. A failed write
-# leaves the original profile untouched.
+# link), starts as a copy of the old file so it keeps its mode (and owner, for
+# root), and is renamed over it. A failed step leaves the original untouched.
 write_profile_atomically() {
   local target="$1"
   local content_file="$2"
@@ -190,12 +262,13 @@ write_profile_atomically() {
 
   local tmp
   tmp="$(mktemp "$(dirname -- "$real")/.ignis-profile.XXXXXX")" || return 1
-  if ! cat "$content_file" > "$tmp"; then
+  if [[ -e "$real" ]] && ! cp -p -- "$real" "$tmp"; then
     rm -f "$tmp"
     return 1
   fi
-  if [[ -e "$real" ]]; then
-    chmod --reference="$real" "$tmp" 2>/dev/null || true
+  if ! cat "$content_file" > "$tmp"; then
+    rm -f "$tmp"
+    return 1
   fi
   if ! mv -f -- "$tmp" "$real"; then
     rm -f "$tmp"
@@ -203,48 +276,49 @@ write_profile_atomically() {
   fi
 }
 
-remove_profile_block() {
-  if profile_skipped_for_sudo; then
-    warn "Running as root through sudo: not editing a shell profile"
-    echo "Remove the '$PROFILE_START_MARK' ... '$PROFILE_END_MARK' block from your own profile by hand." >&2
+remove_profile_block_from() {
+  local file="$1"
+
+  if ! profile_owner_ok "$file"; then
+    warn "$file is owned by another user: not editing it; remove the ignis block for '$PREFIX' by hand"
     return 0
   fi
 
-  if ! profile_has_block; then
-    return 0
-  fi
-
-  if [[ "$PROFILE_OWNED" != "true" ]] && ! profile_markers_balanced "$PROFILE_FILE"; then
-    warn "$PROFILE_FILE has an unbalanced ignis marker: leaving it untouched"
+  if ! profile_markers_balanced "$file"; then
+    warn "$file has an unbalanced ignis marker: leaving it untouched"
     return 0
   fi
 
   if [[ "$DRY_RUN" == "true" ]]; then
-    echo "[DRY-RUN] remove the ignis block from $PROFILE_FILE"
+    echo "[DRY-RUN] remove the ignis block from $file"
     return 0
   fi
 
-  if [[ "$PROFILE_OWNED" == "true" ]]; then
-    rm -f "$PROFILE_FILE"
-  else
-    local tmp_profile
-    tmp_profile="$(mktemp)"
-    awk -v start="$PROFILE_START_MARK" -v end="$PROFILE_END_MARK" '
-      $0 == start { skip = 1; pending = 0; next }
-      skip && $0 == end { skip = 0; next }
-      skip { next }
-      $0 == "" { pending++; next }
-      { for (i = 0; i < pending; i++) print ""; pending = 0; print }
-      END { for (i = 0; i < pending; i++) print "" }
-    ' "$PROFILE_FILE" > "$tmp_profile"
-    if ! write_profile_atomically "$PROFILE_FILE" "$tmp_profile"; then
-      rm -f "$tmp_profile"
-      warn "Could not update $PROFILE_FILE; remove the ignis block by hand"
-      return 0
-    fi
+  local tmp_profile
+  tmp_profile="$(mktemp)"
+  strip_profile_block "$file" > "$tmp_profile" || true
+  if [[ -n "$PROFILE_OWNED_FILE" ]] && [[ "$file" == "$PROFILE_OWNED_FILE" ]] && ! grep -q '[^[:space:]]' "$tmp_profile"; then
+    rm -f "$file"
+  elif ! write_profile_atomically "$file" "$tmp_profile"; then
     rm -f "$tmp_profile"
+    warn "Could not update $file; remove the ignis block by hand"
+    return 0
   fi
-  info "Removed the ignis block from $PROFILE_FILE"
+  rm -f "$tmp_profile"
+  info "Removed the ignis block from $file"
+}
+
+remove_profile_block() {
+  if profile_skipped_for_sudo; then
+    warn "Running as root through sudo: not editing a shell profile"
+    echo "Remove the '# >>> ignis [$PREFIX] >>>' ... '# <<< ignis [$PREFIX] <<<' block from your own profile by hand." >&2
+    return 0
+  fi
+
+  local file
+  for file in "${PROFILE_WITH_BLOCK[@]+"${PROFILE_WITH_BLOCK[@]}"}"; do
+    remove_profile_block_from "$file"
+  done
 }
 
 main() {
@@ -261,8 +335,12 @@ main() {
   [[ -f "$PREFIX/lib/ignis/ignis-bin" ]] && installed+=("$PREFIX/lib/ignis/ignis-bin")
   [[ -d "$PREFIX/share/ignis/std" ]] && installed+=("$PREFIX/share/ignis/std")
 
-  if ! profile_skipped_for_sudo && profile_has_block; then
-    installed+=("the ignis block in $PROFILE_FILE")
+  find_profile_blocks
+  if ! profile_skipped_for_sudo; then
+    local profile_with_block
+    for profile_with_block in "${PROFILE_WITH_BLOCK[@]+"${PROFILE_WITH_BLOCK[@]}"}"; do
+      installed+=("the ignis block in $profile_with_block")
+    done
   fi
 
   if [[ ${#installed[@]} -eq 0 ]]; then

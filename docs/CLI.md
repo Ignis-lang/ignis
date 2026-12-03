@@ -438,7 +438,7 @@ A build, check or test takes the std root from the first of these that is set:
 1. `--std-path <DIR>`.
 2. `std_path` in the governing `ignis.toml`.
 3. `IGNIS_STD_PATH`.
-4. The std next to the binary: `<prefix>/share/ignis/std` for a compiler at `<prefix>/bin/ignis`, when that directory holds a `manifest.toml`. `scripts/install.sh` installs it there.
+4. The std next to the binary: `<prefix>/share/ignis/std` for a compiler at `<prefix>/bin/ignis`, when that directory holds a `manifest.toml`. `scripts/install.sh` installs it there, so no profile (`IGNIS_STD_PATH`, `IGNIS_HOME`) is needed for an installed compiler to find its std.
 
 ## `ignis lsp`
 

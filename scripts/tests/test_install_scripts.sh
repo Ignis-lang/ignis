@@ -38,7 +38,10 @@ reset() {
   printf 'export FOO=1\nalias ll="ls -l"\n' > "$IGNIS_PROFILE_FILE"
 }
 run_install() { bash "$INSTALL" --prefix "$PREFIX" "$@" </dev/null >"$SANDBOX/out.txt" 2>&1; }
-blocks() { grep -c '^# >>> ignis >>>$' "$IGNIS_PROFILE_FILE"; }
+blocks() { grep -c '^# >>> ignis ' "$IGNIS_PROFILE_FILE"; }
+# Portable file facts (no GNU stat): mode string and inode from ls.
+mode_of() { ls -ld -- "$1" | cut -c1-10; }
+inode_of() { ls -di -- "$1" | awk '{print $1}'; }
 
 reset
 if run_install; then pass "install exits 0"; else fail "install exits 0"; cat "$SANDBOX/out.txt"; fi
@@ -48,7 +51,7 @@ check "no lib/ignis created" test ! -e "$PREFIX/lib/ignis"
 check "one block" test "$(blocks)" = 1
 check "block exports IGNIS_STD_PATH" grep -qxF "export IGNIS_STD_PATH=\"$PREFIX/share/ignis/std\"" "$IGNIS_PROFILE_FILE"
 check "block prepends bin to PATH" grep -qF "case \":\$PATH:\" in *\":$PREFIX/bin:\"*) ;; *) export PATH=\"$PREFIX/bin:\$PATH\" ;; esac" "$IGNIS_PROFILE_FILE"
-check "block ends with marker" grep -qx '# <<< ignis <<<' "$IGNIS_PROFILE_FILE"
+check "block ends with marker" grep -qx "# <<< ignis \[$PREFIX\] <<<" "$IGNIS_PROFILE_FILE"
 check "existing profile lines kept" grep -qxF 'export FOO=1' "$IGNIS_PROFILE_FILE"
 check "success output names the profile" grep -qF "$IGNIS_PROFILE_FILE" "$SANDBOX/out.txt"
 
@@ -67,7 +70,7 @@ reset
 run_install --dry-run
 check "--dry-run leaves the profile unchanged" test "$(cat "$IGNIS_PROFILE_FILE")" = "$before"
 check "--dry-run creates no prefix" test ! -e "$PREFIX"
-check "--dry-run prints the block" grep -qF '# >>> ignis >>>' "$SANDBOX/out.txt"
+check "--dry-run prints the block" grep -qF '# >>> ignis ' "$SANDBOX/out.txt"
 
 reset
 mkdir -p "$PREFIX/bin" "$PREFIX/lib/ignis"
@@ -208,10 +211,10 @@ fi
 # truncated in place, so a failed write cannot leave it half written
 reset
 chmod 640 "$IGNIS_PROFILE_FILE"
-inode_before="$(stat -c %i "$IGNIS_PROFILE_FILE")"
+inode_before="$(inode_of "$IGNIS_PROFILE_FILE")"
 run_install
-check "profile replaced by rename (new inode)" test "$(stat -c %i "$IGNIS_PROFILE_FILE")" != "$inode_before"
-check "profile mode kept" test "$(stat -c %a "$IGNIS_PROFILE_FILE")" = 640
+check "profile replaced by rename (new inode)" test "$(inode_of "$IGNIS_PROFILE_FILE")" != "$inode_before"
+check "profile mode kept" test "$(mode_of "$IGNIS_PROFILE_FILE")" = "-rw-r-----"
 check "no temporary profile left behind" sh -c "! ls -A '$(dirname "$IGNIS_PROFILE_FILE")' | grep -q '^\.ignis-profile\.'"
 REAL_PROFILE="$SANDBOX/dotfiles/bashrc"
 mkdir -p "$SANDBOX/dotfiles"
@@ -219,11 +222,11 @@ printf 'export BAR=1\n' > "$REAL_PROFILE"
 ln -sf "$REAL_PROFILE" "$IGNIS_PROFILE_FILE"
 run_install
 check "symlinked profile stays a symlink" test -L "$IGNIS_PROFILE_FILE"
-check "symlink target gets the block" grep -qxF '# >>> ignis >>>' "$REAL_PROFILE"
+check "symlink target gets the block" grep -qF '# >>> ignis ' "$REAL_PROFILE"
 check "symlink target keeps its lines" grep -qxF 'export BAR=1' "$REAL_PROFILE"
 bash "$UNINSTALL" --prefix "$PREFIX" --force </dev/null >/dev/null 2>&1
 check "uninstall keeps the symlink" test -L "$IGNIS_PROFILE_FILE"
-check "uninstall strips the block from the target" sh -c "! grep -qF '# >>> ignis >>>' '$REAL_PROFILE'"
+check "uninstall strips the block from the target" sh -c "! grep -qF '# >>> ignis ' '$REAL_PROFILE'"
 rm -f "$IGNIS_PROFILE_FILE"
 
 # T6: the wrapper-era binary goes, other files in lib/ignis stay
@@ -244,9 +247,13 @@ if [[ ${EUID:-$(id -u)} -ne 0 ]]; then
   reset
   mkdir -p "$PREFIX/lib/ignis" "$PREFIX/bin"
   echo old > "$PREFIX/lib/ignis/ignis-bin"
+  echo oldbin > "$PREFIX/bin/ignis"
   chmod 555 "$PREFIX/bin"
   run_install
+  failed_status=$?
   chmod 755 "$PREFIX/bin"
+  check "failed install exits non-zero" test "$failed_status" -ne 0
+  check "failed install keeps the bin entry unchanged" test "$(cat "$PREFIX/bin/ignis")" = oldbin
   check "failed install keeps the wrapper-era binary" test -f "$PREFIX/lib/ignis/ignis-bin"
 fi
 
@@ -256,5 +263,221 @@ run_install --version v9.9.9
 check "package dir warns about ignored --version" grep -qF -- "--version" "$SANDBOX/out.txt"
 run_install --build
 check "package dir warns about ignored --build" grep -qF -- "--build" "$SANDBOX/out.txt"
+
+# --- S37 advisories ----------------------------------------------------------
+
+REAL_LS="$(command -v ls)"
+REAL_CP="$(command -v cp)"
+REAL_CHMOD="$(command -v chmod)"
+SHIMS="$SANDBOX/shims"
+mkdir -p "$SHIMS"
+install_as() { # install_as <shell> <home> <args...>: default profile selection
+  local shell_path="$1" home_dir="$2"; shift 2
+  env -u IGNIS_PROFILE_FILE HOME="$home_dir" SHELL="$shell_path" bash "$INSTALL" "$@" </dev/null >"$SANDBOX/out.txt" 2>&1
+}
+uninstall_as() {
+  local shell_path="$1" home_dir="$2"; shift 2
+  env -u IGNIS_PROFILE_FILE HOME="$home_dir" SHELL="$shell_path" bash "$UNINSTALL" --force "$@" </dev/null >"$SANDBOX/out.txt" 2>&1
+}
+fresh_home() { rm -rf "$SANDBOX/h"; mkdir -p "$SANDBOX/h"; }
+count_in() { grep -c "$1" "$2" 2>/dev/null; }
+
+# R1: a newline or carriage return in --prefix cannot inject profile lines
+for name in newline cr; do
+  reset
+  before="$(snapshot)"
+  if [[ "$name" == newline ]]; then BAD_PREFIX="$SANDBOX/bad"$'\n'"export EVIL=1"; else BAD_PREFIX="$SANDBOX/bad"$'\r'"x"; fi
+  bash "$INSTALL" --prefix "$BAD_PREFIX" </dev/null >"$SANDBOX/out.txt" 2>&1
+  status=$?
+  check "$name in --prefix: install exits non-zero" test "$status" -ne 0
+  check "$name in --prefix: profile unchanged" test "$(snapshot)" = "$before"
+  check "$name in --prefix: nothing installed" test ! -e "$BAD_PREFIX/bin/ignis"
+  bash "$UNINSTALL" --prefix "$BAD_PREFIX" --force </dev/null >"$SANDBOX/out.txt" 2>&1
+  status=$?
+  check "$name in --prefix: uninstall exits non-zero" test "$status" -ne 0
+done
+
+# R1: a profile that belongs to another user is refused, never re-owned
+cat > "$SHIMS/ls" <<EOF
+#!/bin/sh
+for last; do :; done
+if [ "\$1" = -nd ] && [ "\$last" = "\$FAKE_OWNED_PATH" ]; then
+  echo "-rw-r--r-- 1 4242 4242 0 Jan  1 00:00 \$last"
+  exit 0
+fi
+exec "$REAL_LS" "\$@"
+EOF
+"$REAL_CHMOD" 755 "$SHIMS/ls"
+reset
+FOREIGN="$SANDBOX/foreign_rc"
+printf 'export THEIRS=1\n' > "$FOREIGN"
+before="$(cksum < "$FOREIGN")"
+FAKE_OWNED_PATH="$FOREIGN" PATH="$SHIMS:$PATH" IGNIS_PROFILE_FILE="$FOREIGN" bash "$INSTALL" --prefix "$PREFIX" </dev/null >"$SANDBOX/out.txt" 2>&1
+status=$?
+check "foreign-owned profile: install exits 0" test "$status" -eq 0
+check "foreign-owned profile: left unchanged" test "$(cksum < "$FOREIGN")" = "$before"
+check "foreign-owned profile: says why" grep -qi 'owned by another user' "$SANDBOX/out.txt"
+check "foreign-owned profile: prints the manual lines" grep -qF 'export IGNIS_STD_PATH=' "$SANDBOX/out.txt"
+check "foreign-owned profile: still installs" test -x "$PREFIX/bin/ignis"
+IGNIS_PROFILE_FILE="$FOREIGN" bash "$INSTALL" --prefix "$PREFIX" </dev/null >/dev/null 2>&1
+before="$(cksum < "$FOREIGN")"
+FAKE_OWNED_PATH="$FOREIGN" PATH="$SHIMS:$PATH" IGNIS_PROFILE_FILE="$FOREIGN" bash "$UNINSTALL" --prefix "$PREFIX" --force </dev/null >"$SANDBOX/out.txt" 2>&1
+check "foreign-owned profile: uninstall leaves it unchanged" test "$(cksum < "$FOREIGN")" = "$before"
+check "foreign-owned profile: uninstall says why" grep -qi 'owned by another user' "$SANDBOX/out.txt"
+check "foreign-owned profile: uninstall still removes files" test ! -e "$PREFIX/bin/ignis"
+
+# R3: bash login shells read ~/.bash_profile (else ~/.bash_login, else ~/.profile)
+login_ignis() { env -i HOME="$1" PATH=/usr/bin:/bin "$BASH" --login -c 'command -v ignis' 2>/dev/null; }
+reset
+fresh_home
+printf 'export P=1\n' > "$SANDBOX/h/.profile"
+install_as /bin/bash "$SANDBOX/h" --prefix "$PREFIX"
+check "bash: .bashrc gets the block" grep -qF '# >>> ignis ' "$SANDBOX/h/.bashrc"
+check "bash: ~/.profile gets the block when it is the login file" grep -qF '# >>> ignis ' "$SANDBOX/h/.profile"
+check "bash: ~/.profile keeps its lines" grep -qxF 'export P=1' "$SANDBOX/h/.profile"
+check "bash: a login shell finds ignis" test "$(login_ignis "$SANDBOX/h")" = "$PREFIX/bin/ignis"
+check "bash: the message names the login file" grep -qF "$SANDBOX/h/.profile" "$SANDBOX/out.txt"
+uninstall_as /bin/bash "$SANDBOX/h" --prefix "$PREFIX"
+check "bash: uninstall cleans .bashrc and the login file" test "$(count_in '# >>> ignis' "$SANDBOX/h/.bashrc")$(count_in '# >>> ignis' "$SANDBOX/h/.profile")" = 00
+check "bash: uninstall keeps the login file lines" grep -qxF 'export P=1' "$SANDBOX/h/.profile"
+reset
+fresh_home
+printf 'export BP=1\n' > "$SANDBOX/h/.bash_profile"
+printf 'export P=1\n' > "$SANDBOX/h/.profile"
+install_as /bin/bash "$SANDBOX/h" --prefix "$PREFIX"
+check "bash: ~/.bash_profile wins over ~/.profile" grep -qF '# >>> ignis ' "$SANDBOX/h/.bash_profile"
+check "bash: the shadowed ~/.profile is left alone" test "$(cat "$SANDBOX/h/.profile")" = 'export P=1'
+check "bash: a login shell finds ignis via .bash_profile" test "$(login_ignis "$SANDBOX/h")" = "$PREFIX/bin/ignis"
+reset
+fresh_home
+install_as /bin/bash "$SANDBOX/h" --prefix "$PREFIX"
+check "bash: no login file yet -> ~/.profile is created" grep -qF '# >>> ignis ' "$SANDBOX/h/.profile"
+check "bash: a login shell finds ignis with a created ~/.profile" test "$(login_ignis "$SANDBOX/h")" = "$PREFIX/bin/ignis"
+
+# R3/R4: permissions are preserved without GNU-only chmod --reference, and a
+# failing copy is reported instead of silenced
+cat > "$SHIMS/cp" <<EOF
+#!/bin/sh
+if [ "\$1" = -p ]; then echo "cp: simulated failure" >&2; exit 1; fi
+exec "$REAL_CP" "\$@"
+EOF
+"$REAL_CHMOD" 755 "$SHIMS/cp"
+NO_REFERENCE="$SANDBOX/shims_chmod"
+mkdir -p "$NO_REFERENCE"
+cat > "$NO_REFERENCE/chmod" <<EOF
+#!/bin/sh
+case "\$1" in --reference*) echo "chmod: unrecognized option '\$1'" >&2; exit 1 ;; esac
+exec "$REAL_CHMOD" "\$@"
+EOF
+"$REAL_CHMOD" 755 "$NO_REFERENCE/chmod"
+reset
+chmod 640 "$IGNIS_PROFILE_FILE"
+PATH="$NO_REFERENCE:$PATH" run_install
+check "no chmod --reference: mode kept" test "$(mode_of "$IGNIS_PROFILE_FILE")" = "-rw-r-----"
+check "no chmod --reference: block written" test "$(blocks)" = 1
+chmod 600 "$IGNIS_PROFILE_FILE"
+PATH="$NO_REFERENCE:$PATH" bash "$UNINSTALL" --prefix "$PREFIX" --force </dev/null >/dev/null 2>&1
+check "no chmod --reference: uninstall keeps the mode" test "$(mode_of "$IGNIS_PROFILE_FILE")" = "-rw-------"
+reset
+run_install
+before="$(snapshot)"
+PATH="$SHIMS:$PATH" run_install --prefix "$SANDBOX/prefix2"
+status=$?
+check "failing mode copy: install still exits 0" test "$status" -eq 0
+check "failing mode copy: profile left unchanged" test "$(snapshot)" = "$before"
+check "failing mode copy: warns" grep -q 'Could not update' "$SANDBOX/out.txt"
+check "failing mode copy: prints the manual lines" grep -qF 'export IGNIS_STD_PATH=' "$SANDBOX/out.txt"
+PATH="$SHIMS:$PATH" bash "$UNINSTALL" --prefix "$PREFIX" --force </dev/null >"$SANDBOX/out.txt" 2>&1
+check "failing mode copy: uninstall leaves the profile unchanged" test "$(snapshot)" = "$before"
+check "failing mode copy: uninstall warns" grep -q 'Could not update' "$SANDBOX/out.txt"
+
+# R3/R4: fish writes atomically with the same writer and falls back like POSIX
+fresh_home
+FISH_H="$SANDBOX/h/.config/fish/conf.d/ignis.fish"
+install_as /usr/bin/fish "$SANDBOX/h" --prefix "$PREFIX"
+check "fish: no temporary profile left behind" sh -c "! ls -A '$(dirname "$FISH_H")' | grep -q '^\.ignis-profile\.'"
+inode_before="$(inode_of "$FISH_H")"
+install_as /usr/bin/fish "$SANDBOX/h" --prefix "$PREFIX"
+check "fish: re-install replaces the file by rename" test "$(inode_of "$FISH_H")" != "$inode_before"
+check "fish: re-install keeps one block" test "$(count_in '^# >>> ignis ' "$FISH_H")" = 1
+if [[ ${EUID:-$(id -u)} -ne 0 ]]; then
+  fresh_home
+  mkdir -p "$SANDBOX/h/.config/fish/conf.d"
+  chmod 555 "$SANDBOX/h/.config/fish/conf.d"
+  install_as /usr/bin/fish "$SANDBOX/h" --prefix "$PREFIX"
+  status=$?
+  chmod 755 "$SANDBOX/h/.config/fish/conf.d"
+  check "fish write failure: install exits 0" test "$status" -eq 0
+  check "fish write failure: binary installed" test -x "$PREFIX/bin/ignis"
+  check "fish write failure: warns" grep -q 'Could not update' "$SANDBOX/out.txt"
+  check "fish write failure: prints the fish lines" grep -qF 'set -gx IGNIS_STD_PATH' "$SANDBOX/out.txt"
+fi
+fresh_home
+printf 'not a directory\n' > "$SANDBOX/h/.config"
+install_as /usr/bin/fish "$SANDBOX/h" --prefix "$PREFIX"
+status=$?
+check "fish mkdir failure: install exits 0" test "$status" -eq 0
+check "fish mkdir failure: warns" grep -q 'Could not update' "$SANDBOX/out.txt"
+check "fish mkdir failure: prints the fish lines" grep -qF 'fish_add_path' "$SANDBOX/out.txt"
+
+# R3: IGNIS_HOME is exported again (profile block and manual lines)
+reset
+run_install
+check "block exports IGNIS_HOME" grep -qxF "export IGNIS_HOME=\"$PREFIX/share/ignis\"" "$IGNIS_PROFILE_FILE"
+check "sourced profile exports IGNIS_HOME" test "$(env -i HOME="$HOME" PATH=/usr/bin:/bin "$BASH" -c ". '$IGNIS_PROFILE_FILE' && echo \"\$IGNIS_HOME\"")" = "$PREFIX/share/ignis"
+run_install --no-modify-path
+check "manual lines export IGNIS_HOME" grep -qF "export IGNIS_HOME=\"$PREFIX/share/ignis\"" "$SANDBOX/out.txt"
+fresh_home
+install_as /usr/bin/fish "$SANDBOX/h" --prefix "$PREFIX"
+check "fish block exports IGNIS_HOME" grep -qxF "set -gx IGNIS_HOME \"$PREFIX/share/ignis\"" "$FISH_H"
+
+# R3: one block per prefix
+reset
+PREFIX_A="$SANDBOX/prefixA"
+PREFIX_B="$SANDBOX/prefixB"
+run_install --prefix "$PREFIX_A"
+run_install --prefix "$PREFIX_B"
+check "second prefix adds its own block" test "$(blocks)" = 2
+check "first prefix block survives the second install" grep -qF "$PREFIX_A/bin" "$IGNIS_PROFILE_FILE"
+run_install --prefix "$PREFIX_A"
+check "re-install of a prefix replaces only its own block" test "$(blocks)" = 2
+bash "$UNINSTALL" --prefix "$PREFIX_A" --force </dev/null >/dev/null 2>&1
+check "uninstall of A leaves one block" test "$(blocks)" = 1
+check "uninstall of A leaves B's block" grep -qF "$PREFIX_B/bin" "$IGNIS_PROFILE_FILE"
+check "uninstall of A removes A's block" sh -c "! grep -qF '$PREFIX_A/bin' '$IGNIS_PROFILE_FILE'"
+check "uninstall of A keeps other profile lines" grep -qxF 'export FOO=1' "$IGNIS_PROFILE_FILE"
+bash "$UNINSTALL" --prefix "$PREFIX_B" --force </dev/null >/dev/null 2>&1
+check "uninstall of B removes the last block" test "$(blocks)" = 0
+# a block written by the previous installer (unprefixed markers) belongs to the
+# prefix its IGNIS_STD_PATH names
+reset
+run_install --prefix "$PREFIX_A"
+printf '# >>> ignis >>>\nexport IGNIS_STD_PATH="%s/share/ignis/std"\n# <<< ignis <<<\n' "$PREFIX_B" >> "$IGNIS_PROFILE_FILE"
+bash "$UNINSTALL" --prefix "$PREFIX_A" --force </dev/null >/dev/null 2>&1
+check "legacy block of another prefix survives an uninstall" grep -qF "$PREFIX_B/share/ignis/std" "$IGNIS_PROFILE_FILE"
+run_install --prefix "$PREFIX_B"
+check "install replaces its own legacy block" test "$(grep -c '^# >>> ignis >>>$' "$IGNIS_PROFILE_FILE")" = 0
+check "install leaves one block for its prefix" test "$(blocks)" = 1
+
+# Coverage: zsh, ZDOTDIR, the fallback profile
+reset
+fresh_home
+install_as /usr/bin/zsh "$SANDBOX/h" --prefix "$PREFIX"
+check "zsh: block goes to ~/.zshrc" grep -qF '# >>> ignis ' "$SANDBOX/h/.zshrc"
+uninstall_as /usr/bin/zsh "$SANDBOX/h" --prefix "$PREFIX"
+check "zsh: uninstall removes the block" test "$(count_in '# >>> ignis' "$SANDBOX/h/.zshrc")" = 0
+fresh_home
+mkdir -p "$SANDBOX/zdot"
+ZDOTDIR="$SANDBOX/zdot" install_as /usr/bin/zsh "$SANDBOX/h" --prefix "$PREFIX"
+check "ZDOTDIR: block goes to \$ZDOTDIR/.zshrc" grep -qF '# >>> ignis ' "$SANDBOX/zdot/.zshrc"
+check "ZDOTDIR: ~/.zshrc is not created" test ! -e "$SANDBOX/h/.zshrc"
+ZDOTDIR="$SANDBOX/zdot" uninstall_as /usr/bin/zsh "$SANDBOX/h" --prefix "$PREFIX"
+check "ZDOTDIR: uninstall removes the block" test "$(count_in '# >>> ignis' "$SANDBOX/zdot/.zshrc")" = 0
+fresh_home
+install_as /bin/dash "$SANDBOX/h" --prefix "$PREFIX"
+check "fallback shell: block goes to ~/.profile" grep -qF '# >>> ignis ' "$SANDBOX/h/.profile"
+check "fallback shell: no ~/.bashrc" test ! -e "$SANDBOX/h/.bashrc"
+uninstall_as /bin/dash "$SANDBOX/h" --prefix "$PREFIX"
+check "fallback shell: uninstall removes the block" test "$(count_in '# >>> ignis' "$SANDBOX/h/.profile")" = 0
 
 exit "$FAILED"
