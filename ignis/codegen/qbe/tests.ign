@@ -1013,3 +1013,13 @@ function qbeGeneratedCallsToTrackedFunctionsPassNoCaller(): void {
 function qbeStepsFloatPlacesByOne(): void {
   qbeRunExpected("function main(): i32 { let mut single: f32 = 1.5; let oldSingle: f32 = single++; let newSingle: f32 = ++single; let mut double: f64 = 0.25; let oldDouble: f64 = double--; let newDouble: f64 = --double; if (oldSingle != 1.5 || newSingle != 3.5 || single != 3.5) { return 1; } if (oldDouble != 0.25 || newDouble != -1.75 || double != -1.75) { return 2; } return 0; }", 0);
 }
+
+/// A slice's fields are addressed as `{ data, len }`: `length()` and `asPtr()`
+/// read the word at offset 8 and offset 0 of the slice header.
+@test
+function qbeAddressesSliceFields(): void {
+  let source: str = "function lengthOf(bytes: u8[]): u64 { return bytes.length(); } function firstOf(bytes: u8[]): u8 { let data: *u8 = bytes.asPtr(); return @read<u8>(data); } function main(): i32 { let values: u8[3] = [7, 8, 9]; let view: u8[] = values; if (lengthOf(view) != 3) { return 1; } if (firstOf(view) != 7) { return 2; } return 0; }";
+  let emission: QbeEmission = qbeEmit(source);
+  Test::assert(emission.error.isNone());
+  qbeRunExpected(source, 0);
+}

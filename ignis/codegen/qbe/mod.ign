@@ -501,6 +501,40 @@ export namespace CodegenQbe {
     return Option::NONE;
   }
 
+  /// Whether `ty`, looking through pointers and references, is a slice.
+  function sliceBehind(
+    defStore: &mut Analyzer::DefinitionStore,
+    typeStore: &mut Analyzer::TypeStore,
+    ty: Analyzer::TypeId,
+  ): boolean {
+    let mut current: Analyzer::TypeId = ty;
+
+    while (true) {
+      let resolved: Analyzer::TypeId = CodegenQbe::resolveType(defStore, typeStore, current);
+
+      let Option::SOME(typeNode) = typeStore.get(resolved) else {
+        return false;
+      };
+
+      match (typeNode) {
+        Analyzer::Type::Slice(_) -> {
+          return true;
+        },
+        Analyzer::Type::Pointer(pointer) -> {
+          current = pointer.pointee;
+        },
+        Analyzer::Type::Reference(reference) -> {
+          current = reference.referent;
+        },
+        _ -> {
+          return false;
+        },
+      };
+    }
+
+    return false;
+  }
+
   /// The size in bytes of a value of `ty`, computed by the emitter's own
   /// layout. Unsupported types fail the unit closed through `emitter.error`.
   function typeSize(
@@ -5870,6 +5904,26 @@ export namespace CodegenQbe {
 
       let offset: u64 = CodegenQbe::qbeEnvFieldOffset(emitter, defStore, typeStore, env, node.fieldIndex as u64);
       let address: String = CodegenQbe::qbeAddressOffset(emitter, &baseAddress, offset);
+
+      emitter.out.pushStr(`    %t${node.dest.raw()} =l copy ${address.toStr()}\n`.toStr());
+      return;
+    }
+
+    // A slice is the two words `{ data, len }` (see `docs/ABI.md`), so field 0
+    // is its `data` pointer at offset 0 and any other index its `len` one word
+    // later, as `CodegenC::fieldMemberForType` names them.
+    if (CodegenQbe::sliceBehind(defStore, typeStore, baseType)) {
+      let Option::SOME(sliceAddress) = CodegenQbe::valueOperand(emitter, defStore, typeStore, symbols, function_, &node.base) else {
+        return;
+      };
+
+      let mut sliceOffset: u64 = 0;
+
+      if (node.fieldIndex != 0) {
+        sliceOffset = Abi::POINTER_SIZE;
+      }
+
+      let address: String = CodegenQbe::qbeAddressOffset(emitter, &sliceAddress, sliceOffset);
 
       emitter.out.pushStr(`    %t${node.dest.raw()} =l copy ${address.toStr()}\n`.toStr());
       return;
