@@ -2298,6 +2298,61 @@ export namespace Analyzer {
       return name.equals("Drop") || name.equals("Clone") || name.equals("Copy") || name.equals("Send") || name.equals("Sync") || name.equals("Eq") || name.equals("Hash");
     }
 
+    /// The canonical `Eq` of `std::hash`, the one declaration `T: Eq` and
+    /// `@implements(Eq)` mean when no trait named `Eq` is in scope. `NONE` when
+    /// `std::hash` is not part of the program.
+    function canonicalEqTrait(
+      defStore: &mut Analyzer::DefinitionStore,
+      symbols: &mut Analyzer::SymbolTable,
+    ): Option<Analyzer::DefinitionId> {
+      let mut symbolsRef: &mut Analyzer::SymbolTable = symbols;
+      let sym: Analyzer::SymbolId = symbolsRef.intern("Eq");
+      let candidates: Vector<Analyzer::DefinitionId> = defStore.definitionsNamed(sym);
+      let mut index: u64 = 0;
+
+      while (index < candidates.length()) {
+        if (let Option::SOME(candidate) = candidates.get(index)) {
+          if (isTraitDef(defStore, *candidate) && isInStdHash(defStore, *candidate)) {
+            return Option::SOME(*candidate);
+          }
+        }
+
+        index += 1;
+      }
+
+      return Option::NONE;
+    }
+
+    /// Whether `traitId` is the canonical `Eq` declared by `std::hash`, judged
+    /// by the declaration and not by its name: a trait named `Eq` anywhere else
+    /// is not it.
+    function isCanonicalEqTrait(
+      defStore: &mut Analyzer::DefinitionStore,
+      symbols: &mut Analyzer::SymbolTable,
+      traitId: Analyzer::DefinitionId,
+    ): boolean {
+      if (let Option::SOME(canonical) = canonicalEqTrait(defStore, symbols)) {
+        return canonical.raw() == traitId.raw();
+      }
+
+      return false;
+    }
+
+    function isInStdHash(
+      defStore: &mut Analyzer::DefinitionStore,
+      defId: Analyzer::DefinitionId,
+    ): boolean {
+      let Option::SOME(module) = defStore.defModuleOf(defId) else {
+        return false;
+      };
+
+      if (let Option::SOME(moduleName) = defStore.moduleDisplayNameOf(module)) {
+        return moduleName.equals("std::hash");
+      }
+
+      return false;
+    }
+
     /// The label of an unknown-trait diagnostic: what the written path names
     /// instead, when it names a declaration that is not a trait, and whether a
     /// trait of that name exists out of scope.
@@ -2566,7 +2621,18 @@ export namespace Analyzer {
         while (boundIndex < generic.bounds.length()) {
           if (let Option::SOME(bound) = generic.bounds.get(boundIndex)) {
             if (bound.segments.length() > 0) {
-              let traitId: Option<Analyzer::DefinitionId> = lookupTraitPath(state, defStore, symbols, &bound.segments, bound.span);
+              let mut traitId: Option<Analyzer::DefinitionId> = lookupTraitPath(state, defStore, symbols, &bound.segments, bound.span);
+
+              // A bare `Eq` with no trait of that name in scope is the
+              // canonical `std::hash::Eq`, as written, imported or not.
+              if (traitId.isNone() && bound.segments.length() == 1) {
+                if (let Option::SOME(written) = bound.segments.get(0)) {
+                  if (written.equals("Eq")) {
+                    traitId = canonicalEqTrait(defStore, symbols);
+                  }
+                }
+              }
+
               let unresolved: boolean = traitId.isNone();
               references.push(traitId);
 

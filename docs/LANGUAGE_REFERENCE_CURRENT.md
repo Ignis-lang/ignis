@@ -202,8 +202,9 @@ function sum(bytes: u8[]): u64 {
 }
 ```
 
-`length()` is the number of elements, as `u64`. `asPtr()` is a read-only pointer `*T` to the
-first element; a slice is a read-only view, so there is no mutable form. Neither takes arguments,
+`length()` is the number of elements, as `u64`; a fixed array `T[N]` answers it too, as `N`.
+`asPtr()` is a read-only pointer `*T` to the first element of a slice; a slice is a read-only
+view, so there is no mutable form, and a fixed array has no `asPtr()`. Neither takes arguments,
 and they win over any extension method of the same name. Other methods come from extension
 blocks over slices (`extension<T: Eq> T[] { ... }`, see 4.8); a call on a fixed array `T[N]`
 reaches them through the array's slice. The receiver is evaluated once.
@@ -1521,7 +1522,7 @@ function countdown(count: &mut i32): i32 {
 }
 ```
 
-**Equality on a bounded type parameter.** `==` and `!=` on two values of a type parameter `T: Eq` mean `@eq<T>(&a, &b)` and its negation: neither operand is moved, and after monomorphization the comparison uses the same strategy `@eq<T>` uses for the concrete type (primitives, `str`, `String`, records and enums that implement `Eq`). Without the `Eq` bound the comparison is still A0019.
+**Equality on a bounded type parameter.** `==` and `!=` on two values of a type parameter `T: Eq` mean `@eq<T>(&a, &b)` and its negation: neither operand is moved, and after monomorphization the comparison uses the same strategy `@eq<T>` uses for the concrete type (primitives, `str`, `String`, records and enums that implement `Eq`). `Eq` here is the canonical `std::hash::Eq`, with or without an import; a trait of your own named `Eq` does not give the comparison. Without the bound the comparison is still A0019.
 
 ```ignis
 function indexOf<T: Eq>(items: T[], value: T): i64 {

@@ -172,8 +172,11 @@ export namespace Analyzer {
 
         // A reference to a number reads as that number, so an unsuffixed
         // literal on the right adopts the referent's type.
+        // A right operand that can itself be a reference gets no such
+        // expectation: two references are compared as written, and the
+        // expectation would turn that mismatch into a different diagnostic.
         if (let Option::SOME(referent) = Analyzer::Typecheck::scalarReferenceReferent(defStore, typeStore, leftType)) {
-          if (Analyzer::Typecheck::isNumericTypeQuiet(defStore, typeStore, referent)) {
+          if (Analyzer::Typecheck::isNumericTypeQuiet(defStore, typeStore, referent) && !Analyzer::Typecheck::mayBeReference(module, b.right)) {
             rightExpected = Option::SOME(referent);
           }
         }
@@ -446,8 +449,10 @@ export namespace Analyzer {
       return Option::NONE;
     }
 
-    /// Whether `typeId` is a type parameter of the function being checked that
-    /// is bounded by the `Eq` trait, which gives its values `==` and `!=`.
+    /// Whether `typeId` is a type parameter in scope of the callable being
+    /// checked (its own, or those of the record, enum or extension block that
+    /// owns it) bounded by the canonical `std::hash::Eq`, which gives its values
+    /// `==` and `!=`. The bound is the declaration, not a trait named `Eq`.
     function isEqBoundedTypeParam(
       state: &mut Analyzer::Typecheck::TypecheckState,
       defStore: &mut Analyzer::DefinitionStore,
@@ -472,12 +477,8 @@ export namespace Analyzer {
 
       while (index < boundTraits.length()) {
         if (let Option::SOME(traitId) = boundTraits.get(index)) {
-          if (let Option::SOME(Analyzer::Definition::Trait(trait_)) = defStore.get(*traitId)) {
-            let traitName: String = Analyzer::Typecheck::copyCheckSymbolText(&*symbols, trait_.name);
-
-            if (traitName.equals("Eq")) {
-              return true;
-            }
+          if (Analyzer::Resolver::isCanonicalEqTrait(defStore, symbols, *traitId)) {
+            return true;
           }
         }
 
@@ -956,6 +957,25 @@ export namespace Analyzer {
       }
 
       return Option::NONE;
+    }
+
+    /// Whether the expression `exprId` can have a reference type: a name, a
+    /// member, a call or a `&` expression, or a group around one. Literals and
+    /// operators over them always produce values.
+    function mayBeReference(module: &Ast::Module, exprId: Ast::ExpressionId): boolean {
+      let Option::SOME(expr) = module.expressions.get(exprId) else {
+        return false;
+      };
+
+      return match (expr) {
+        Ast::Expression::Node::Grouped(grouped) -> Analyzer::Typecheck::mayBeReference(module, grouped.expression),
+        Ast::Expression::Node::Variable(_)
+        | Ast::Expression::Node::Path(_)
+        | Ast::Expression::Node::MemberAccess(_)
+        | Ast::Expression::Node::Call(_)
+        | Ast::Expression::Node::Reference(_) -> true,
+        _ -> false,
+      };
     }
 
     /// The referent of `typeId` when it is a reference to a scalar: a number,
@@ -2985,6 +3005,14 @@ export namespace Analyzer {
         }
       }
 
+      // A fixed array knows its length, as a slice does: `array.length()` is
+      // `N as u64`, and wins over an extension method of that name.
+      if (ma.member.equals("length")) {
+        if (let Option::SOME(arrayElement) = Analyzer::Typecheck::fixedArrayElementType(defStore, typeStore, receiverType)) {
+          return Analyzer::Typecheck::checkSliceIntrinsicCall(state, typeStore, callExprId, call, memberExprId, ma, arrayElement);
+        }
+      }
+
       // An `@extension(T)` function answers `value.name(args)` for a receiver
       // of type `T`, including the primitives no record or enum owns. Owner
       // methods win: the lookup only runs when the receiver has no owner able
@@ -3012,7 +3040,7 @@ export namespace Analyzer {
       }
 
       if (extensionFunctionOpt.isNone()) {
-        extensionOwnerOpt = Analyzer::Typecheck::extensionMethodOwner(
+        let lookup: Analyzer::Typecheck::ExtensionOwnerLookup = Analyzer::Typecheck::extensionMethodOwner(
           defStore,
           typeStore,
           symbols,
@@ -3020,6 +3048,13 @@ export namespace Analyzer {
           blockReceiverType,
           ma.member.toStr(),
         );
+
+        if (lookup.ambiguous.length() > 0) {
+          Analyzer::Typecheck::reportAmbiguousExtensionMethod(state, defStore, typeStore, symbols, ma.span, blockReceiverType, ma.member.toStr(), &lookup.ambiguous);
+          return Option::NONE;
+        }
+
+        extensionOwnerOpt = lookup.owner;
       }
 
       let throughExtensionBlock: boolean = extensionOwnerOpt.isSome();
@@ -4350,13 +4385,15 @@ export namespace Analyzer {
         return false;
       }
 
-      let mut mutating: boolean = false;
+      // A definition that is not a function cannot say whether it mutates its
+      // receiver; accepting the call would let a mutation through a temporary
+      // compile, so it is rejected.
+      let Option::SOME(Analyzer::Definition::Function(extensionFn)) = defStore.get(extensionDefId) else {
+        Analyzer::Typecheck::emitUnsupported(state, ma.span, "extension method calls whose declaration is not a function");
+        return false;
+      };
 
-      if (let Option::SOME(Analyzer::Definition::Function(extensionFn)) = defStore.get(extensionDefId)) {
-        mutating = extensionFn.extensionMutable;
-      }
-
-      if (!mutating) {
+      if (!extensionFn.extensionMutable) {
         return true;
       }
 
@@ -5097,7 +5134,8 @@ export namespace Analyzer {
       return name.equals("length") || name.equals("asPtr");
     }
 
-    /// `slice.length()` is the element count as `u64`; `slice.asPtr()` is a
+    /// `slice.length()` (and `array.length()` on a fixed array) is the element
+    /// count as `u64`; `slice.asPtr()` is a
     /// read-only pointer to the first element, since a slice is a read-only view.
     function checkSliceIntrinsicCall(
       state: &mut Analyzer::Typecheck::TypecheckState,

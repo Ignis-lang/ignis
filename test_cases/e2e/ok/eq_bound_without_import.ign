@@ -1,0 +1,68 @@
+// e2e: std
+// `T: Eq` written without an import names the canonical `std::hash::Eq`, so
+// `==` works on `T` exactly as the user wrote it.
+const COLORS: char[6] = ['r', 'o', 'y', 'g', 'b', 'v'];
+
+function indexOf<T: Eq>(items: T[], value: T): Option<u64> {
+  let mut index: u64 = 0;
+
+  while (index < items.length()) {
+    if (items[index] == value) {
+      return Option::SOME(index);
+    }
+
+    index += 1;
+  }
+
+  return Option::NONE;
+}
+
+enum Choice<T: Eq> {
+  PICK(T),
+  SKIP,
+
+  matches(&self, value: T): boolean {
+    return match (self) {
+      Choice::PICK(inner) -> inner == value,
+      Choice::SKIP -> false,
+    };
+  }
+}
+
+record Holder<T: Eq> {
+  public item: T;
+
+  isSame(&self, other: T): boolean {
+    let check: (T) -> boolean = (candidate: T): boolean -> self.item == candidate;
+    return check(other);
+  }
+}
+
+function main(): i32 {
+  let Option::SOME(found) = indexOf<char>(COLORS, 'g') else {
+    return 1;
+  };
+
+  if (found != 3) {
+    return 2;
+  }
+
+  if (indexOf<char>(COLORS, 'x').isSome()) {
+    return 3;
+  }
+
+  let pick: Choice<i32> = Choice::PICK(4);
+  let skip: Choice<i32> = Choice::SKIP;
+
+  if (!pick.matches(4) || pick.matches(5) || skip.matches(4)) {
+    return 4;
+  }
+
+  let holder: Holder<i32> = Holder<i32> { item: 7 };
+
+  if (!holder.isSame(7) || holder.isSame(8)) {
+    return 5;
+  }
+
+  return 0;
+}

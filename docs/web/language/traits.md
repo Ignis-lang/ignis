@@ -42,7 +42,9 @@ names resolve to the trait they refer to, the way a type name does, so two trait
 in different namespaces stay apart: implementing `A::Named` does not satisfy a `B::Named` bound.
 A trait has to be in scope, declared, in an enclosing namespace or imported, like any type; only
 the lang traits and `Eq` and `Hash` are accepted without a declaration. Naming something that is
-not a trait in scope, in `@implements` or in a bound, is a compile-time error.
+not a trait in scope, in `@implements` or in a bound, is a compile-time error. A bare `Eq` is
+the standard `std::hash::Eq` unless a trait named `Eq` is in scope, and only that one gives a
+type parameter `==`.
 
 ## Extension blocks over slices
 
@@ -78,8 +80,11 @@ function main(): i32 {
 ```
 
 A fixed array such as `COLORS` calls the same methods as the slice `char[]` it converts to, and
-that slice is read-only, so a method taking `&mut self` is rejected on one. A slice's own
-`length()` and `asPtr()` win over a block's method of the same name. A block that implements a
+that slice is read-only, so a method taking `&mut self` is rejected on one. The built-in
+`length()` of a slice or a fixed array, and the `asPtr()` of a slice, win over a block's method of
+the same name. When several blocks declare the method a call names, a block in your own module
+shadows the standard library's (your `indexOf` over `T[]` answers instead of std's), and several
+blocks of one level make the call ambiguous (A0262). A block that implements a
 trait is declared in the module of the trait, since a slice has no module of its own.
 
 ## Lang traits

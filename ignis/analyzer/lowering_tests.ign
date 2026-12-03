@@ -37,6 +37,12 @@ function loweringCountErrors(bag: &DiagnosticBag): u64 {
 /// the `if let` desugar be covered while the selfhost typechecker still
 /// rejects let conditions outright.
 function loweringRenderChecked(source: str, requireCleanAnalysis: boolean): String {
+  return loweringRenderIn(source, requireCleanAnalysis, false);
+}
+
+/// `loweringRenderChecked` with the module named `std::hash` when `asStdHash`
+/// is set, for a source that declares the canonical `Eq`.
+function loweringRenderIn(source: str, requireCleanAnalysis: boolean, asStdHash: boolean): String {
   let mut sourceMap: SourceMap = SourceMap::new();
   let file: SourceFile = SourceFile::create(&mut sourceMap, "lowering_tests.ign", source);
   let parsed: ParseOutput = Parser::parseFile(&file);
@@ -47,6 +53,10 @@ function loweringRenderChecked(source: str, requireCleanAnalysis: boolean): Stri
   let mut symbols: Analyzer::SymbolTable = Analyzer::SymbolTable::init();
   let mut typeStore: Analyzer::TypeStore = Analyzer::TypeStore::init();
   let mut defStore: Analyzer::DefinitionStore = Analyzer::DefinitionStore::init();
+
+  if (asStdHash) {
+    defStore.setModuleDisplayName(0, String::create("std::hash"));
+  }
 
   let output: Analyzer::AnalyzerOutput = Analyzer::analyzeModule(
     &mut defStore,
@@ -1127,8 +1137,10 @@ function loweringStepValueUsesASingleEvaluatedPlace(): void {
 /// node over references to both operands, negated for `!=`.
 @test
 function loweringEqualityOnAnEqBoundedTypeParamBecomesBuiltinEq(): void {
-  let rendered: String = loweringRender(
+  let rendered: String = loweringRenderIn(
     "trait Eq {\n  equals(&self, other: &Self): boolean;\n}\n\nfunction same<T: Eq>(left: T, right: T): boolean {\n  return left == right;\n}\n\nfunction differ<T: Eq>(left: T, right: T): boolean {\n  return left != right;\n}\n",
+    true,
+    true,
   );
 
   loweringAssertRenderedContains(&rendered, "BuiltinEq");

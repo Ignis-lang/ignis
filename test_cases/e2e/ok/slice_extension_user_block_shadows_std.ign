@@ -1,0 +1,39 @@
+// e2e: std
+// A block over `T[]` in the caller's own module shadows a block of another
+// module (std's) that declares the same method: the user's `indexOf` answers,
+// while the std methods it does not redefine still apply.
+extension<T: Eq> T[] {
+  indexOf(&self, value: T): Option<u64> {
+    return Option::SOME(99);
+  }
+}
+
+const COLORS: char[6] = ['r', 'o', 'y', 'g', 'b', 'v'];
+
+function throughSlice(colors: char[]): Option<u64> {
+  return colors.indexOf('g');
+}
+
+function main(): i32 {
+  let Option::SOME(found) = COLORS.indexOf('g') else {
+    return 1;
+  };
+
+  if (found != 99) {
+    return 2;
+  }
+
+  let Option::SOME(viaSlice) = throughSlice(COLORS) else {
+    return 3;
+  };
+
+  if (viaSlice != 99) {
+    return 4;
+  }
+
+  if (!COLORS.contains('g') || COLORS.contains('x')) {
+    return 5;
+  }
+
+  return 0;
+}

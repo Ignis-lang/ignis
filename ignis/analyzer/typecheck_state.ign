@@ -3991,13 +3991,33 @@ export namespace Analyzer {
       @panic("unreachable: requireMethodOwner match did not return");
     }
 
+    /// What `extensionMethodOwner` found: the block that answers the call, or,
+    /// when several blocks of the same tier declare the name, all of them.
+    record ExtensionOwnerLookup {
+      public owner: Option<Analyzer::Typecheck::RequiredMethodOwner>;
+      public ambiguous: Vector<Analyzer::DefinitionId>;
+    }
+
+    /// An `ExtensionOwnerLookup` that found nothing.
+    function noExtensionOwner(): Analyzer::Typecheck::ExtensionOwnerLookup {
+      return Analyzer::Typecheck::ExtensionOwnerLookup {
+        owner: Option::NONE,
+        ambiguous: Vector::new<Analyzer::DefinitionId>(),
+      };
+    }
+
     /// The extension block that answers `value.name(args)` for a receiver of
     /// `receiverType`, as the owner the call is checked against: its methods,
     /// and for a generic block its own type parameters bound to the
-    /// receiver's arguments. `NONE` when the receiver's own record or enum
+    /// receiver's arguments. No owner when the receiver's own record or enum
     /// declares a method of that name, which wins, or when no extension block
     /// for the type declares one. A generic block counts only where the
     /// receiver satisfies its bounds, judged from inside `enclosing`.
+    ///
+    /// Several blocks may declare the same name for one receiver: a block in
+    /// the module being analyzed shadows those of other modules (a user block
+    /// over std's), and several blocks left at the same level are returned as
+    /// `ambiguous` for the caller to report.
     function extensionMethodOwner(
       defStore: &mut Analyzer::DefinitionStore,
       typeStore: &mut Analyzer::TypeStore,
@@ -4005,11 +4025,11 @@ export namespace Analyzer {
       enclosing: Analyzer::DefinitionId,
       receiverType: Analyzer::TypeId,
       name: str,
-    ): Option<Analyzer::Typecheck::RequiredMethodOwner> {
+    ): Analyzer::Typecheck::ExtensionOwnerLookup {
       let matches: Vector<Analyzer::TypeBounds::ExtensionMatch> = Analyzer::TypeBounds::extensionsFor(defStore, typeStore, receiverType);
 
       if (matches.length() == 0) {
-        return Option::NONE;
+        return Analyzer::Typecheck::noExtensionOwner();
       }
 
       let resolved: Analyzer::Typecheck::AliasResolutionResult = Analyzer::Typecheck::resolveAliasChainChecked(defStore, typeStore, receiverType);
@@ -4047,14 +4067,20 @@ export namespace Analyzer {
         };
 
         if (Analyzer::ResolverBodies::lookupMethodInTable(defStore, &nativeMethods, name, symbols).isSome()) {
-          return Option::NONE;
+          return Analyzer::Typecheck::noExtensionOwner();
         }
 
         if (Analyzer::ResolverBodies::lookupMethodInTable(defStore, &nativeStatics, name, symbols).isSome()) {
-          return Option::NONE;
+          return Analyzer::Typecheck::noExtensionOwner();
         }
       }
 
+      // Every applicable block declaring the name. The caller's own module
+      // shadows the others, so a user block beside std's wins; several blocks
+      // left in the same tier leave the call without a single meaning.
+      let callerModule: u64 = defStore.activeModuleIndex();
+      let mut declaring: Vector<Analyzer::TypeBounds::ExtensionMatch> = Vector::new<Analyzer::TypeBounds::ExtensionMatch>();
+      let mut local: Vector<Analyzer::TypeBounds::ExtensionMatch> = Vector::new<Analyzer::TypeBounds::ExtensionMatch>();
       let mut index: u64 = 0;
 
       while (index < matches.length()) {
@@ -4070,36 +4096,150 @@ export namespace Analyzer {
           continue;
         }
 
-        let mut instanceMethods: Vector<Analyzer::DefinitionId> = Vector::new<Analyzer::DefinitionId>();
-        let mut staticMethods: Vector<Analyzer::DefinitionId> = Vector::new<Analyzer::DefinitionId>();
-        let mut typeParams: Vector<Analyzer::DefinitionId> = Vector::new<Analyzer::DefinitionId>();
+        if (Analyzer::Typecheck::extensionBlockDeclares(defStore, symbols, entry.extension, name)) {
+          let found: Analyzer::TypeBounds::ExtensionMatch = Analyzer::TypeBounds::ExtensionMatch {
+            extension: entry.extension,
+            typeArguments: Analyzer::TypeBounds::copyTypeIds(&entry.typeArguments),
+          };
 
-        if (let Option::SOME(Analyzer::Definition::Record(record_)) = defStore.get(entry.extension)) {
-          instanceMethods = Analyzer::Typecheck::copyDefinitionIdVector(&record_.instanceMethods);
-          staticMethods = Analyzer::Typecheck::copyDefinitionIdVector(&record_.staticMethods);
-          typeParams = Analyzer::Typecheck::copyDefinitionIdVector(&record_.typeParams);
-        }
-
-        let declaresInstance: boolean = Analyzer::ResolverBodies::lookupMethodInTable(defStore, &instanceMethods, name, symbols).isSome();
-        let declaresStatic: boolean = Analyzer::ResolverBodies::lookupMethodInTable(defStore, &staticMethods, name, symbols).isSome();
-
-        if (declaresInstance || declaresStatic) {
-          let typeParamSymbols: Vector<Analyzer::SymbolId> = Analyzer::Typecheck::ownerTypeParamSymbols(defStore, &typeParams);
-
-          return Option::SOME(Analyzer::Typecheck::RequiredMethodOwner {
-            defId: entry.extension,
-            typeId: resolved.typeId,
-            instanceMethods: instanceMethods,
-            staticMethods: staticMethods,
-            typeParamSymbols: typeParamSymbols,
-            typeArguments: Analyzer::Typecheck::copyVariantPayloadTypeIds(&entry.typeArguments),
-          });
+          if (Analyzer::Typecheck::sameModule(defStore.defModuleOf(entry.extension), callerModule)) {
+            local.push(found);
+          } else {
+            declaring.push(found);
+          }
         }
 
         index += 1;
       }
 
-      return Option::NONE;
+      let chosen: Vector<Analyzer::TypeBounds::ExtensionMatch> = Analyzer::Typecheck::nearestExtensionBlocks(local, declaring);
+
+      if (chosen.length() == 0) {
+        return Analyzer::Typecheck::noExtensionOwner();
+      }
+
+      if (chosen.length() > 1) {
+        let mut blocks: Vector<Analyzer::DefinitionId> = Vector::new<Analyzer::DefinitionId>();
+        let mut chosenIndex: u64 = 0;
+
+        while (chosenIndex < chosen.length()) {
+          if (let Option::SOME(entry) = chosen.get(chosenIndex)) {
+            blocks.push(entry.extension);
+          }
+
+          chosenIndex += 1;
+        }
+
+        return Analyzer::Typecheck::ExtensionOwnerLookup { owner: Option::NONE, ambiguous: blocks };
+      }
+
+      let Option::SOME(entry) = chosen.get(0) else {
+        return Analyzer::Typecheck::noExtensionOwner();
+      };
+
+      let mut instanceMethods: Vector<Analyzer::DefinitionId> = Vector::new<Analyzer::DefinitionId>();
+      let mut staticMethods: Vector<Analyzer::DefinitionId> = Vector::new<Analyzer::DefinitionId>();
+      let mut typeParams: Vector<Analyzer::DefinitionId> = Vector::new<Analyzer::DefinitionId>();
+
+      if (let Option::SOME(Analyzer::Definition::Record(record_)) = defStore.get(entry.extension)) {
+        instanceMethods = Analyzer::Typecheck::copyDefinitionIdVector(&record_.instanceMethods);
+        staticMethods = Analyzer::Typecheck::copyDefinitionIdVector(&record_.staticMethods);
+        typeParams = Analyzer::Typecheck::copyDefinitionIdVector(&record_.typeParams);
+      }
+
+      let typeParamSymbols: Vector<Analyzer::SymbolId> = Analyzer::Typecheck::ownerTypeParamSymbols(defStore, &typeParams);
+
+      return Analyzer::Typecheck::ExtensionOwnerLookup {
+        owner: Option::SOME(Analyzer::Typecheck::RequiredMethodOwner {
+          defId: entry.extension,
+          typeId: resolved.typeId,
+          instanceMethods: instanceMethods,
+          staticMethods: staticMethods,
+          typeParamSymbols: typeParamSymbols,
+          typeArguments: Analyzer::Typecheck::copyVariantPayloadTypeIds(&entry.typeArguments),
+        }),
+        ambiguous: Vector::new<Analyzer::DefinitionId>(),
+      };
+    }
+
+    /// Reports A0262 for `value.name(args)` when several extension blocks over
+    /// the receiver's type, none of them in the caller's module, or several in
+    /// it, declare `name`, naming the module of each block.
+    function reportAmbiguousExtensionMethod(
+      state: &mut Analyzer::Typecheck::TypecheckState,
+      defStore: &mut Analyzer::DefinitionStore,
+      typeStore: &mut Analyzer::TypeStore,
+      symbols: &mut Analyzer::SymbolTable,
+      span: SourceSpan,
+      receiverType: Analyzer::TypeId,
+      name: str,
+      blocks: &Vector<Analyzer::DefinitionId>,
+    ): void {
+      let receiverName: String = typeStore.nameOfResolved(receiverType, &*defStore, &*symbols);
+      let mut places: String = String::create("");
+      let mut index: u64 = 0;
+
+      while (index < blocks.length()) {
+        if (let Option::SOME(block) = blocks.get(index)) {
+          let mut moduleText: String = String::create("?");
+
+          if (let Option::SOME(module) = defStore.defModuleOf(*block)) {
+            if (let Option::SOME(moduleName) = defStore.moduleDisplayNameOf(module)) {
+              moduleText = moduleName.clone();
+            }
+          }
+
+          if (index > 0) {
+            places.pushStr(index + 1 == blocks.length() ? " and " : ", ");
+          }
+
+          places.pushStr("the extension block in '");
+          places.pushStr(moduleText.toStr());
+          places.pushStr("'");
+        }
+
+        index += 1;
+      }
+
+      let message: String = `method '${name}' is declared by more than one extension block over '${receiverName.toStr()}': ${places.toStr()}`;
+      Analyzer::Typecheck::emitDiagnosticLabeled(
+        state,
+        span,
+        DiagnosticCode::AMBIGUOUS_BOUND_METHOD,
+        message.toStr(),
+        "a block in the caller's own module shadows those of other modules; rename one of the methods",
+      );
+    }
+
+    /// The blocks of the caller's own module when it has any declaring the
+    /// method, otherwise those of other modules.
+    function nearestExtensionBlocks(
+      local: Vector<Analyzer::TypeBounds::ExtensionMatch>,
+      other: Vector<Analyzer::TypeBounds::ExtensionMatch>,
+    ): Vector<Analyzer::TypeBounds::ExtensionMatch> {
+      if (local.length() > 0) {
+        return local;
+      }
+
+      return other;
+    }
+
+    /// Whether the extension block `block` declares an instance or static
+    /// method named `name`.
+    function extensionBlockDeclares(
+      defStore: &mut Analyzer::DefinitionStore,
+      symbols: &mut Analyzer::SymbolTable,
+      block: Analyzer::DefinitionId,
+      name: str,
+    ): boolean {
+      let Option::SOME(Analyzer::Definition::Record(record_)) = defStore.get(block) else {
+        return false;
+      };
+
+      let instanceMethods: Vector<Analyzer::DefinitionId> = Analyzer::Typecheck::copyDefinitionIdVector(&record_.instanceMethods);
+      let staticMethods: Vector<Analyzer::DefinitionId> = Analyzer::Typecheck::copyDefinitionIdVector(&record_.staticMethods);
+
+      return Analyzer::ResolverBodies::lookupMethodInTable(defStore, &instanceMethods, name, symbols).isSome() || Analyzer::ResolverBodies::lookupMethodInTable(defStore, &staticMethods, name, symbols).isSome();
     }
 
     /// Reports `value.name(args)` on a receiver that is neither a record nor an

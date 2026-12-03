@@ -112,6 +112,10 @@ Rules:
 - Records and enums can implement canonical `Eq`.
 - Generic `std::test::Test::assertEq<T>` / `assertNe<T>` and builtin `@eq<T>` rely on this contract.
 - Unsupported equality must be rejected during analysis before code generation.
+- A bare `Eq` in a bound (`T: Eq`) or in `@implements(Eq)` names this declaration, imported or not,
+  when no trait named `Eq` is in scope. Only a bound that resolves to the `std::hash` declaration
+  gives its type parameter `==` and `!=`; the rule compares declarations, not names, so a trait
+  named `Eq` of your own, in scope or in a namespace (`T: Mine::Eq`), does not.
 
 Compile-time directives that want to derive trait conformance must target the current implementation model: internal attached methods plus implemented-trait metadata.
 
@@ -504,13 +508,19 @@ function main(): i32 {
   static length. That slice is read-only, so a method taking `&mut self` is an error on a fixed
   array. A fixed array reached through a reference or a field works the same way.
 - The built-in `length()` and `asPtr()` of a slice win over a block's method of the same name.
-  A fixed array has no `length()`, so a block over `T[]` may declare one.
+  A fixed array has the built-in `length()` too (`N as u64`), which wins over a block's `length`;
+  it has no `asPtr()`, so a block over `T[]` may declare that one.
 - A generic block is monomorphized per element type: one program can call `indexOf` on a
   `char[6]`, an `i32[4]`, a `str[3]`, and the slice of a `Vector<Point>`.
 - Blocks over slices coexist unless they implement the same trait: a generic block and a block
   over one slice type, `extension<T> T[]` and `extension char[]`, overlap for it (A0287). Method
-  names do not clash across blocks implementing different traits or none; the first block that
-  declares the name answers.
+  names are resolved per call: when several applicable blocks declare the method a call names,
+  those declared in the module of the code making the call shadow the ones of other modules (a
+  block of your own over `T[]` shadows the standard library's `indexOf`; the std methods you do
+  not redefine still apply, and std's own calls keep using std's block). When two or more blocks
+  of the same level still declare it, for example two blocks of your module, or two of another
+  module, the call is ambiguous (A0262) and the message names the module of each block. A generic
+  block counts only where the element type meets its bounds.
 - A slice has no declaring module and no name a path can write, like a primitive for A0286: a
   block over one that implements a trait is declared in the trait's module. A block without a
   trait is not bound to a module, so the standard library declares its slice methods where it

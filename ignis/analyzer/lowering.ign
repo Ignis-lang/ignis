@@ -2843,6 +2843,75 @@ export namespace Lowering {
     });
   }
 
+  /// `array.length()` on a fixed array `T[N]`: the array is viewed as the slice
+  /// over it, exactly as for a method of a block over `T[]`, and the call reads
+  /// that slice's `len` (`N`), so the receiver is lowered once.
+  function lowerArrayLengthCall(
+    defStore: &mut Analyzer::DefinitionStore,
+    typeStore: &mut Analyzer::TypeStore,
+    symbols: &mut Analyzer::SymbolTable,
+    module: &Ast::Module,
+    output: &Analyzer::AnalyzerOutput,
+    locals: &mut Lowering::LocalMap,
+    hir: &mut Hir::HirStore,
+    call: &Ast::Expression::Call,
+    memberAccess: &Ast::Expression::MemberAccess,
+    baseType: Analyzer::TypeId,
+    arrayType: Analyzer::TypeId,
+    arrayElement: Analyzer::TypeId,
+  ): Hir::HirId {
+    let base: Hir::HirId = Lowering::lowerExpr(defStore, typeStore, symbols, module, output, locals, hir, memberAccess.object);
+    let mut arrayValue: Hir::HirId = base;
+
+    if (Lowering::referenceReferent(defStore, typeStore, baseType).isSome()) {
+      let mut derefHirRef: &mut Hir::HirStore = hir;
+      arrayValue = derefHirRef.alloc(Hir::HirNode {
+        kind: Hir::HirKind::Dereference(base),
+        span: memberAccess.span,
+        typeId: arrayType,
+      });
+    }
+
+    let mut arrayLength: u64 = 0;
+    let resolvedArray: Analyzer::Typecheck::AliasResolutionResult = Analyzer::Typecheck::resolveAliasChainChecked(defStore, typeStore, arrayType);
+
+    if (let Option::SOME(Analyzer::Type::FixedArray(_, length)) = typeStore.get(resolvedArray.typeId)) {
+      arrayLength = length;
+    }
+
+    let mut sliceTypeStoreRef: &mut Analyzer::TypeStore = typeStore;
+    let sliceType: Analyzer::TypeId = sliceTypeStoreRef.slice(arrayElement);
+    let lengthType: Analyzer::TypeId = Lowering::unsignedInt64Type(typeStore);
+
+    let mut lengthHirRef: &mut Hir::HirStore = hir;
+    let lengthNode: Hir::HirId = lengthHirRef.alloc(Hir::HirNode {
+      kind: Hir::HirKind::Literal(Hir::LiteralValue::UnsignedInt64(arrayLength)),
+      span: memberAccess.span,
+      typeId: lengthType,
+    });
+
+    let mut sliceHirRef: &mut Hir::HirStore = hir;
+    let slice: Hir::HirId = sliceHirRef.alloc(Hir::HirNode {
+      kind: Hir::HirKind::MakeSlice(Hir::HirMakeSlice {
+        data: arrayValue,
+        len: lengthNode,
+        elementType: arrayElement,
+      }),
+      span: memberAccess.span,
+      typeId: sliceType,
+    });
+
+    let mut hirRef: &mut Hir::HirStore = hir;
+    return hirRef.alloc(Hir::HirNode {
+      kind: Hir::HirKind::FieldAccess(Hir::HirFieldAccess {
+        base: slice,
+        fieldIndex: 1,
+      }),
+      span: call.span,
+      typeId: lengthType,
+    });
+  }
+
   function lowerMethodCall(
     defStore: &mut Analyzer::DefinitionStore,
     typeStore: &mut Analyzer::TypeStore,
@@ -2929,6 +2998,25 @@ export namespace Lowering {
           memberAccess,
           baseType,
           elementType,
+        );
+      }
+    }
+
+    if (pipedFirstArg.isNone() && memberAccess.member.equals("length")) {
+      if (let Option::SOME(arrayElement) = Analyzer::Typecheck::fixedArrayElementType(defStore, typeStore, receiverType)) {
+        return Lowering::lowerArrayLengthCall(
+          defStore,
+          typeStore,
+          symbols,
+          module,
+          output,
+          locals,
+          hir,
+          call,
+          memberAccess,
+          baseType,
+          receiverType,
+          arrayElement,
         );
       }
     }

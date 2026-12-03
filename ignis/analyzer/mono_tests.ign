@@ -42,6 +42,12 @@ function monoContains(haystack: &String, needle: str): boolean {
 /// `withCaptures` runs capture analysis first, the order the driver uses:
 /// closures reach monomorphization already carrying an environment layout.
 function monoRenderWith(source: str, withCaptures: boolean): String {
+  return monoRenderIn(source, withCaptures, false);
+}
+
+/// `monoRenderWith` with the module named `std::hash` when `asStdHash` is set,
+/// for a source that declares the canonical `Eq`.
+function monoRenderIn(source: str, withCaptures: boolean, asStdHash: boolean): String {
   let mut sourceMap: SourceMap = SourceMap::new();
   let file: SourceFile = SourceFile::create(&mut sourceMap, "mono_tests.ign", source);
   let parsed: ParseOutput = Parser::parseFile(&file);
@@ -52,6 +58,10 @@ function monoRenderWith(source: str, withCaptures: boolean): String {
   let mut symbols: Analyzer::SymbolTable = Analyzer::SymbolTable::init();
   let mut typeStore: Analyzer::TypeStore = Analyzer::TypeStore::init();
   let mut defStore: Analyzer::DefinitionStore = Analyzer::DefinitionStore::init();
+
+  if (asStdHash) {
+    defStore.setModuleDisplayName(0, String::create("std::hash"));
+  }
 
   let output: Analyzer::AnalyzerOutput = Analyzer::analyzeModule(
     &mut defStore,
@@ -103,8 +113,10 @@ function monoResolvesBuiltinEqToRecordMethod(): void {
 
 @test
 function monoResolvesEqualityOnAnEqBoundedTypeParam(): void {
-  let rendered: String = monoRender(
+  let rendered: String = monoRenderIn(
     "trait Eq {\n  equals(&self, other: &Self): boolean;\n}\n\n@implements(Eq)\n@implements(Copy)\nrecord Point {\n  public x: i32;\n\n  public equals(&self, other: &Point): boolean {\n    return self.x == other.x;\n  }\n}\n\nfunction same<T: Eq>(a: T, b: T): boolean {\n  return a == b;\n}\n\nfunction main(): i32 {\n  if (same<i32>(1, 1) && same<Point>(Point { x: 1 }, Point { x: 1 })) {\n    return 0;\n  }\n\n  return 1;\n}\n",
+    false,
+    true,
   );
 
   Test::assert(monoContains(&rendered, "BuiltinEq"));

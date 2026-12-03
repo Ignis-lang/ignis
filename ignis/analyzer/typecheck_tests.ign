@@ -16567,6 +16567,10 @@ function typecheckEqBoundOutput(body: str): Analyzer::AnalyzerOutput {
   let mut typeStore: Analyzer::TypeStore = Analyzer::TypeStore::init();
   let mut symbols: Analyzer::SymbolTable = Analyzer::SymbolTable::init();
 
+  // The source declares `Eq` as the module `std::hash` does: only that
+  // declaration grants `==`, so the module takes its name.
+  defStore.setModuleDisplayName(0, String::create("std::hash"));
+
   return typecheckAnalyzeModule(&mut defStore, &mut typeStore, &mut symbols, &parsed.module);
 }
 
@@ -16586,6 +16590,17 @@ function typecheckAcceptsEqualityOnAnEqBoundedTypeParam(): void {
 function typecheckRejectsEqualityOnAnUnboundedTypeParam(): void {
   let output: Analyzer::AnalyzerOutput = typecheckEqBoundOutput(
     "function same<T>(left: T, right: T): boolean {\n  return left == right;\n}\n",
+  );
+
+  assertSingleDiagnostic(&output, DiagnosticCode::INVALID_BINARY_OPERAND_TYPE, "Binary operator '==' cannot be applied to types 'T' and 'T'");
+}
+
+/// Scenario: a trait named `Eq` that is not the canonical `std::hash::Eq`
+/// does not grant equality, whatever its name.
+@test
+function typecheckRejectsEqualityOnAUserTraitNamedEq(): void {
+  let output: Analyzer::AnalyzerOutput = typecheckReferenceReadOutput(
+    "trait Eq {\n  equals(&self, other: &Self): boolean;\n}\n\nfunction same<T: Eq>(left: T, right: T): boolean {\n  return left == right;\n}\n",
   );
 
   assertSingleDiagnostic(&output, DiagnosticCode::INVALID_BINARY_OPERAND_TYPE, "Binary operator '==' cannot be applied to types 'T' and 'T'");
@@ -16678,4 +16693,78 @@ function typecheckReportsTheReadTypeOfAMismatchedReferenceOperand(): void {
   );
 
   assertSingleDiagnosticCode(&output, DiagnosticCode::TYPE_MISMATCH);
+}
+
+/// Scenario: two blocks over a slice type of one module declare the same
+/// method for the same receiver: neither shadows the other, so the call is
+/// ambiguous and the message names the type.
+@test
+function typecheckRejectsAMethodDeclaredByTwoExtensionBlocksOfOneModule(): void {
+  let output: Analyzer::AnalyzerOutput = typecheckReferenceReadOutput(
+    "extension<T: Eq> T[] {\n  rank(&self, value: T): u64 {\n    return 1;\n  }\n}\n\nextension char[] {\n  rank(&self, value: char): u64 {\n    return 2;\n  }\n}\n\nfunction main(): i32 {\n  let colors: char[3] = ['r', 'o', 'y'];\n  return colors.rank('o') as i32;\n}\n",
+  );
+
+  Test::assertEq<u64>(output.typecheck.diagnostics.length(), 1);
+  let Option::SOME(diagnostic) = output.typecheck.diagnostics.get(0) else {
+    @panic("missing ambiguity diagnostic");
+  };
+  Test::assertEq<str>(diagnostic.code, DiagnosticCode::AMBIGUOUS_BOUND_METHOD);
+  let text: String = String::create(diagnostic.messageText());
+  Test::assert(text.startsWith("method 'rank' is declared by more than one extension block over 'char[]'"));
+}
+
+/// Scenario (previous behavior): a method only one block declares keeps
+/// resolving, whatever other blocks the receiver has.
+@test
+function typecheckKeepsAMethodOnlyOneExtensionBlockDeclares(): void {
+  let output: Analyzer::AnalyzerOutput = typecheckReferenceReadOutput(
+    "extension<T: Eq> T[] {\n  rank(&self, value: T): u64 {\n    return 1;\n  }\n}\n\nextension char[] {\n  weight(&self): u64 {\n    return 2;\n  }\n}\n\nfunction main(): i32 {\n  let colors: char[3] = ['r', 'o', 'y'];\n  return (colors.rank('o') + colors.weight()) as i32;\n}\n",
+  );
+
+  Test::assertEq<u64>(typecheckCountErrors(&output.diagnostics), 0);
+}
+
+/// Scenario: `length()` on a fixed array is the element count as `u64`, and
+/// a wrong use is rejected like the same call on a slice.
+@test
+function typecheckTypesLengthOnAFixedArrayAsU64(): void {
+  let output: Analyzer::AnalyzerOutput = typecheckReferenceReadOutput(
+    "function probe(values: i32[3], view: &i32[3]): u64 {\n  return values.length() + view.length();\n}\n",
+  );
+
+  Test::assertEq<u64>(typecheckCountErrors(&output.diagnostics), 0);
+
+  let wrongType: Analyzer::AnalyzerOutput = typecheckReferenceReadOutput(
+    "function probe(values: i32[3]): i32 {\n  return values.length();\n}\n",
+  );
+
+  assertSingleDiagnosticCode(&wrongType, DiagnosticCode::TYPE_MISMATCH);
+
+  let withArgument: Analyzer::AnalyzerOutput = typecheckReferenceReadOutput(
+    "function probe(values: i32[3]): u64 {\n  return values.length(1);\n}\n",
+  );
+
+  Test::assertEq<u64>(typecheckCountErrors(&withArgument.diagnostics), 1);
+}
+
+/// Scenario (previous behavior): a fixed array still has no other built-in
+/// method; `asPtr()` and unknown names are reported as before.
+@test
+function typecheckStillRejectsUnknownMethodsOnAFixedArray(): void {
+  let output: Analyzer::AnalyzerOutput = typecheckReferenceReadOutput(
+    "function probe(values: i32[3]): u64 {\n  return values.missing();\n}\n",
+  );
+
+  assertSingleDiagnosticCode(&output, DiagnosticCode::FIELD_NOT_FOUND);
+}
+
+/// Scenario: a reference to a number on the left of a comparison whose right
+/// operand is a call or a name keeps the two-reference mismatch.
+@test
+function typecheckKeepsTheMismatchOfTwoReferencesWithACallOnTheRight(): void {
+  let output: Analyzer::AnalyzerOutput = typecheckReferenceReadOutput(
+    "function make(): &i32 {\n  let value: i32 = 1;\n  return &value;\n}\n\nfunction probe(left: &i32): boolean {\n  return left < make();\n}\n",
+  );
+
+  Test::assertEq<u64>(typecheckCountErrors(&output.diagnostics), 1);
 }
