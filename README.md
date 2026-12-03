@@ -64,8 +64,13 @@ root through sudo (for example `curl ... | sudo bash`), the installer does not
 edit any profile: it prints the lines for you to add to your own. It also leaves
 a profile with an unbalanced marker, a profile owned by another user (for
 example one named by `IGNIS_PROFILE_FILE` while running as root) and a profile
-it cannot write untouched, and prints the lines instead. A `--prefix` containing
-a newline or carriage return is rejected.
+it cannot write untouched, and prints the lines instead; this includes a failed
+mode copy (`cp -p`), which skips that profile edit with a warning. `--dry-run`
+reports the same outcome (the warning and the lines, not "write to"). The prefix
+is normalized first (trailing slashes dropped, an existing directory resolved to
+its canonical path), so `--prefix p/` and a symlink to `p` share one block, and
+blocks of other prefixes are kept with a warning naming the profile and the
+prefix. A `--prefix` containing a newline or carriage return is rejected.
 
 ### Build from Source
 

@@ -76,6 +76,22 @@ if [[ "$PREFIX" == *$'\n'* ]] || [[ "$PREFIX" == *$'\r'* ]]; then
   exit 1
 fi
 
+# Strips trailing slashes from the prefix and, when the directory exists,
+# resolves it to its canonical absolute path, so every spelling of one prefix
+# builds and matches the same profile block.
+normalize_prefix() {
+  local trimmed="$PREFIX" resolved
+  while [[ "$trimmed" == */ ]] && [[ "$trimmed" != "/" ]]; do
+    trimmed="${trimmed%/}"
+  done
+  if [[ -d "$trimmed" ]] && resolved="$(cd -P -- "$trimmed" 2>/dev/null && pwd -P)" && [[ -n "$resolved" ]]; then
+    trimmed="$resolved"
+  fi
+  PREFIX="$trimmed"
+}
+
+normalize_prefix
+
 check_prefix_writable() {
   if [[ "$DRY_RUN" == "true" ]]; then
     return 0
@@ -227,6 +243,59 @@ profile_markers_balanced() {
   ' "$1"
 }
 
+# Names (one per line) the prefix of every ignis block in $1 that is not this
+# prefix's: a block with another prefix's markers, or a block with the previous
+# installer's unprefixed markers that does not name this prefix. A legacy block
+# is attributed through its IGNIS_STD_PATH line, "(unknown)" without one.
+foreign_profile_blocks() {
+  IGNIS_AWK_START="$(profile_start_mark)" \
+    IGNIS_AWK_STD_POSIX="export IGNIS_STD_PATH=\"$PREFIX/share/ignis/std\"" \
+    IGNIS_AWK_STD_FISH="set -gx IGNIS_STD_PATH \"$PREFIX/share/ignis/std\"" \
+    awk '
+    function is_end(line) {
+      return line == "# <<< ignis <<<" || (index(line, "# <<< ignis [") == 1 && substr(line, length(line) - 4) == "] <<<")
+    }
+    function std_prefix(line,   value) {
+      if (index(line, "export IGNIS_STD_PATH=\"") == 1) value = substr(line, 24)
+      else if (index(line, "set -gx IGNIS_STD_PATH \"") == 1) value = substr(line, 25)
+      else return ""
+      sub(/"$/, "", value)
+      sub(/\/share\/ignis\/std$/, "", value)
+      return value
+    }
+    BEGIN {
+      start = ENVIRON["IGNIS_AWK_START"]
+      std_posix = ENVIRON["IGNIS_AWK_STD_POSIX"]
+      std_fish = ENVIRON["IGNIS_AWK_STD_FISH"]
+    }
+    buffering {
+      if ($0 == std_posix || $0 == std_fish) ours = 1
+      if (std_prefix($0) != "") named = std_prefix($0)
+      if (is_end($0)) {
+        buffering = 0
+        if (!ours) print (named == "" ? "(unknown)" : named)
+      }
+      next
+    }
+    $0 == start { skip = 1; next }
+    skip { if (is_end($0)) skip = 0; next }
+    $0 == "# >>> ignis >>>" { buffering = 1; ours = 0; named = ""; next }
+    index($0, "# >>> ignis [") == 1 && substr($0, length($0) - 4) == "] >>>" {
+      print substr($0, 14, length($0) - 18); skip = 1; next
+    }
+  ' "$1"
+}
+
+# Warns, naming the profile and the block's prefix, about each ignis block in
+# $1 that this run leaves alone.
+warn_foreign_blocks() {
+  local file="$1" other
+  [[ -f "$file" ]] || return 0
+  while IFS= read -r other; do
+    warn "$file also holds an ignis block for prefix $other: leaving it alone"
+  done < <(foreign_profile_blocks "$file")
+}
+
 # Whether profile $1 holds this prefix's block.
 profile_has_block() {
   [[ -f "$1" ]] && strip_profile_block "$1" >/dev/null
@@ -293,6 +362,8 @@ remove_profile_block_from() {
     echo "[DRY-RUN] remove the ignis block from $file"
     return 0
   fi
+
+  warn_foreign_blocks "$file"
 
   local tmp_profile
   tmp_profile="$(mktemp)"

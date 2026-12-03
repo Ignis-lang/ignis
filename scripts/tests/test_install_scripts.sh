@@ -480,4 +480,71 @@ check "fallback shell: no ~/.bashrc" test ! -e "$SANDBOX/h/.bashrc"
 uninstall_as /bin/dash "$SANDBOX/h" --prefix "$PREFIX"
 check "fallback shell: uninstall removes the block" test "$(count_in '# >>> ignis' "$SANDBOX/h/.profile")" = 0
 
+# --- S38 follow-ups ----------------------------------------------------------
+
+# (a) the prefix is normalized before blocks are built or matched
+reset
+LINK_A="$SANDBOX/linkA"
+ln -sfn "$PREFIX_A" "$LINK_A"
+run_install --prefix "$PREFIX_A"
+run_install --prefix "$PREFIX_A/"
+check "trailing slash: re-install replaces instead of duplicating" test "$(blocks)" = 1
+run_install --prefix "$LINK_A"
+check "symlinked prefix: re-install replaces instead of duplicating" test "$(blocks)" = 1
+check "symlinked prefix: block names the canonical path" grep -qxF "# >>> ignis [$PREFIX_A] >>>" "$IGNIS_PROFILE_FILE"
+bash "$UNINSTALL" --prefix "$PREFIX_A/" --force </dev/null >/dev/null 2>&1
+check "uninstall with a trailing slash removes the block" test "$(blocks)" = 0
+run_install --prefix "$PREFIX_A"
+bash "$UNINSTALL" --prefix "$LINK_A" --force </dev/null >/dev/null 2>&1
+check "uninstall through a symlink removes the block" test "$(blocks)" = 0
+reset
+run_install --prefix "$PREFIX_A"
+bash "$UNINSTALL" --prefix "$PREFIX_A//" --force </dev/null >/dev/null 2>&1
+check "uninstall with repeated trailing slashes removes the block" test "$(blocks)" = 0
+
+# (b) a block that is not this prefix's is named in a warning
+reset
+run_install --prefix "$PREFIX_A"
+run_install --prefix "$PREFIX_B"
+run_install --prefix "$PREFIX_A"
+check "install warns about another prefix's block" grep -qF "ignis block for prefix $PREFIX_B" "$SANDBOX/out.txt"
+check "install names the profile in that warning" grep -qF "$IGNIS_PROFILE_FILE" "$SANDBOX/out.txt"
+bash "$UNINSTALL" --prefix "$PREFIX_A" --force </dev/null >"$SANDBOX/out.txt" 2>&1
+check "uninstall warns about another prefix's block" grep -qF "ignis block for prefix $PREFIX_B" "$SANDBOX/out.txt"
+check "uninstall names the profile in that warning" grep -qF "$IGNIS_PROFILE_FILE" "$SANDBOX/out.txt"
+reset
+run_install --prefix "$PREFIX_A"
+printf '# >>> ignis >>>\nexport IGNIS_STD_PATH="%s/share/ignis/std"\n# <<< ignis <<<\n' "$PREFIX_B" >> "$IGNIS_PROFILE_FILE"
+run_install --prefix "$PREFIX_A"
+check "install warns about a legacy block of another prefix" grep -qF "ignis block for prefix $PREFIX_B" "$SANDBOX/out.txt"
+reset
+run_install --prefix "$PREFIX_A"
+printf '# >>> ignis >>>\nexport SOMETHING=1\n# <<< ignis <<<\n' >> "$IGNIS_PROFILE_FILE"
+run_install --prefix "$PREFIX_A"
+check "install warns about a legacy block of unknown prefix" grep -qF 'ignis block for prefix (unknown)' "$SANDBOX/out.txt"
+reset
+run_install --prefix "$PREFIX_A"
+run_install --prefix "$PREFIX_A"
+check "no warning when the only block is this prefix's" sh -c "! grep -q 'ignis block for prefix' '$SANDBOX/out.txt'"
+
+# (c) --dry-run reports the real outcome for a profile it would not edit
+reset
+printf '# >>> ignis >>>\nexport KEEP_ME=1\n' >> "$IGNIS_PROFILE_FILE"
+before="$(snapshot)"
+rm -rf "$PREFIX_A"
+run_install --prefix "$PREFIX_A" --dry-run
+check "dry-run unbalanced: profile unchanged" test "$(snapshot)" = "$before"
+check "dry-run unbalanced: no 'write to' claim" sh -c "! grep -qF 'write to $IGNIS_PROFILE_FILE' '$SANDBOX/out.txt'"
+check "dry-run unbalanced: says why" grep -q 'unbalanced' "$SANDBOX/out.txt"
+check "dry-run unbalanced: prints the manual lines" grep -qF 'Add these lines' "$SANDBOX/out.txt"
+reset
+printf 'export THEIRS=1\n' > "$FOREIGN"
+FAKE_OWNED_PATH="$FOREIGN" PATH="$SHIMS:$PATH" IGNIS_PROFILE_FILE="$FOREIGN" bash "$INSTALL" --prefix "$PREFIX_A" --dry-run </dev/null >"$SANDBOX/out.txt" 2>&1
+check "dry-run foreign-owned: no 'write to' claim" sh -c "! grep -qF 'write to $FOREIGN' '$SANDBOX/out.txt'"
+check "dry-run foreign-owned: says why" grep -qi 'owned by another user' "$SANDBOX/out.txt"
+check "dry-run foreign-owned: prints the manual lines" grep -qF 'Add these lines' "$SANDBOX/out.txt"
+reset
+run_install --prefix "$PREFIX_A" --dry-run
+check "dry-run of a writable profile still says 'write to'" grep -qF "write to $IGNIS_PROFILE_FILE" "$SANDBOX/out.txt"
+
 exit "$FAILED"

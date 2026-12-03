@@ -123,6 +123,22 @@ if [[ "$PREFIX" == *$'\n'* ]] || [[ "$PREFIX" == *$'\r'* ]]; then
   exit 1
 fi
 
+# Strips trailing slashes from the prefix and, when the directory exists,
+# resolves it to its canonical absolute path, so every spelling of one prefix
+# builds and matches the same profile block.
+normalize_prefix() {
+  local trimmed="$PREFIX" resolved
+  while [[ "$trimmed" == */ ]] && [[ "$trimmed" != "/" ]]; do
+    trimmed="${trimmed%/}"
+  done
+  if [[ -d "$trimmed" ]] && resolved="$(cd -P -- "$trimmed" 2>/dev/null && pwd -P)" && [[ -n "$resolved" ]]; then
+    trimmed="$resolved"
+  fi
+  PREFIX="$trimmed"
+}
+
+normalize_prefix
+
 normalize_version() {
   local input="$1"
   if [[ "$input" == "latest" ]]; then
@@ -582,6 +598,59 @@ strip_profile_block() {
   ' "$1"
 }
 
+# Names (one per line) the prefix of every ignis block in $1 that is not this
+# prefix's: a block with another prefix's markers, or a block with the previous
+# installer's unprefixed markers that does not name this prefix. A legacy block
+# is attributed through its IGNIS_STD_PATH line, "(unknown)" without one.
+foreign_profile_blocks() {
+  IGNIS_AWK_START="$(profile_start_mark)" \
+    IGNIS_AWK_STD_POSIX="export IGNIS_STD_PATH=\"$PREFIX/share/ignis/std\"" \
+    IGNIS_AWK_STD_FISH="set -gx IGNIS_STD_PATH \"$PREFIX/share/ignis/std\"" \
+    awk '
+    function is_end(line) {
+      return line == "# <<< ignis <<<" || (index(line, "# <<< ignis [") == 1 && substr(line, length(line) - 4) == "] <<<")
+    }
+    function std_prefix(line,   value) {
+      if (index(line, "export IGNIS_STD_PATH=\"") == 1) value = substr(line, 24)
+      else if (index(line, "set -gx IGNIS_STD_PATH \"") == 1) value = substr(line, 25)
+      else return ""
+      sub(/"$/, "", value)
+      sub(/\/share\/ignis\/std$/, "", value)
+      return value
+    }
+    BEGIN {
+      start = ENVIRON["IGNIS_AWK_START"]
+      std_posix = ENVIRON["IGNIS_AWK_STD_POSIX"]
+      std_fish = ENVIRON["IGNIS_AWK_STD_FISH"]
+    }
+    buffering {
+      if ($0 == std_posix || $0 == std_fish) ours = 1
+      if (std_prefix($0) != "") named = std_prefix($0)
+      if (is_end($0)) {
+        buffering = 0
+        if (!ours) print (named == "" ? "(unknown)" : named)
+      }
+      next
+    }
+    $0 == start { skip = 1; next }
+    skip { if (is_end($0)) skip = 0; next }
+    $0 == "# >>> ignis >>>" { buffering = 1; ours = 0; named = ""; next }
+    index($0, "# >>> ignis [") == 1 && substr($0, length($0) - 4) == "] >>>" {
+      print substr($0, 14, length($0) - 18); skip = 1; next
+    }
+  ' "$1"
+}
+
+# Warns, naming the profile and the block's prefix, about each ignis block in
+# $1 that this run leaves alone.
+warn_foreign_blocks() {
+  local file="$1" other
+  [[ -f "$file" ]] || return 0
+  while IFS= read -r other; do
+    warn "$file also holds an ignis block for prefix $other: leaving it alone"
+  done < <(foreign_profile_blocks "$file")
+}
+
 print_manual_profile_lines() {
   echo "Add these lines to your shell profile:" >&2
   profile_block | sed 's/^/  /' >&2
@@ -604,23 +673,34 @@ profile_markers_balanced() {
   ' "$1"
 }
 
+# Prints why profile $1 must not be edited (and succeeds), or fails when it
+# can be edited.
+profile_edit_blocker() {
+  if ! profile_owner_ok "$1"; then
+    echo "$1 is owned by another user: not editing it (the installer will not change its owner)"
+    return 0
+  fi
+  if [[ -f "$1" ]] && ! profile_markers_balanced "$1"; then
+    echo "$1 has an unbalanced ignis marker: not editing it"
+    return 0
+  fi
+  return 1
+}
+
 # Writes this prefix's block into profile $1 (replacing its previous block).
 # On success appends to PROFILE_UPDATED; when the file cannot be edited safely
 # it warns and appends to PROFILE_SKIPPED, never aborting the install.
 update_profile_file() {
   local file="$1"
 
-  if ! profile_owner_ok "$file"; then
-    warn "$file is owned by another user: not editing it (the installer will not change its owner)"
+  local blocker
+  if blocker="$(profile_edit_blocker "$file")"; then
+    warn "$blocker"
     PROFILE_SKIPPED+=("$file")
     return 0
   fi
 
-  if [[ -f "$file" ]] && ! profile_markers_balanced "$file"; then
-    warn "$file has an unbalanced ignis marker: not editing it"
-    PROFILE_SKIPPED+=("$file")
-    return 0
-  fi
+  warn_foreign_blocks "$file"
 
   if ! mkdir -p "$(dirname -- "$file")" 2>/dev/null; then
     warn "Could not update $file; it was left unchanged"
@@ -677,11 +757,20 @@ update_profile() {
   fi
 
   if [[ "$DRY_RUN" == "true" ]]; then
-    local dry_file
+    local dry_file dry_blocker dry_blocked=false
     for dry_file in "${PROFILE_FILES[@]}"; do
+      if dry_blocker="$(profile_edit_blocker "$dry_file")"; then
+        warn "$dry_blocker"
+        dry_blocked=true
+        continue
+      fi
+      warn_foreign_blocks "$dry_file"
       echo "[DRY-RUN] write to $dry_file:"
       profile_block | sed 's/^/[DRY-RUN]   /'
     done
+    if [[ "$dry_blocked" == "true" ]]; then
+      print_manual_profile_lines
+    fi
     return 0
   fi
 
@@ -794,6 +883,7 @@ main() {
     install_files "$tmp_dir/pkg"
   fi
 
+  normalize_prefix
   update_profile
 
   if [[ "$DRY_RUN" == "true" ]]; then
