@@ -8723,6 +8723,23 @@ export namespace Borrowck {
     );
   }
 
+  /// Whether the assignment target `placeId` is a call, or a place projected
+  /// out of one: `f() = v`, `*f() = v`, `f().field = v`.
+  function isPlaceRootedAtCall(hir: &Hir::HirStore, placeId: Hir::HirId): boolean {
+    let Option::SOME(node) = hir.get(placeId) else {
+      return false;
+    };
+
+    return match (&node.kind) {
+      Hir::HirKind::Call(_) -> true,
+      Hir::HirKind::MethodCall(_) -> true,
+      Hir::HirKind::FieldAccess(access) -> Borrowck::isPlaceRootedAtCall(hir, access.base),
+      Hir::HirKind::Dereference(inner) -> Borrowck::isPlaceRootedAtCall(hir, inner),
+      Hir::HirKind::Index(indexNode) -> Borrowck::isPlaceRootedAtCall(hir, indexNode.base),
+      _ -> false,
+    };
+  }
+
   function checkAssign(
     defStore: &mut Analyzer::DefinitionStore,
     typeStore: &mut Analyzer::TypeStore,
@@ -8736,6 +8753,14 @@ export namespace Borrowck {
     span: SourceSpan,
   ): void {
     Borrowck::checkNode(defStore, typeStore, symbols, hir, state, diagnostics, schedules, assign.value);
+
+    // A place that is not rooted at a local is not walked as a use below, so a
+    // call in it would never borrow its receiver: `slot.valueRef() = 5` would
+    // write through `&mut slot` while a borrow of `slot` is live. The call
+    // runs like any other expression, so it is checked like one.
+    if (Borrowck::isPlaceRootedAtCall(hir, assign.target)) {
+      Borrowck::checkNode(defStore, typeStore, symbols, hir, state, diagnostics, schedules, assign.target);
+    }
 
     if (let Option::SOME(target) = Borrowck::extractRootVariable(hir, assign.target)) {
       if (state.borrowValue(target.raw()) != Borrowck::BORROW_NONE) {

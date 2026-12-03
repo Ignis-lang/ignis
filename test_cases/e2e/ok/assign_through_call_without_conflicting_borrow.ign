@@ -1,0 +1,32 @@
+// e2e: std
+// Assigning through a call returning `&mut T` stays accepted when no other
+// borrow of the same value is live.
+record Slot {
+  public value: i32;
+
+  public valueRef(&mut self): &mut i32 {
+    return &mut self.value;
+  }
+}
+
+function main(): i32 {
+  let mut slot: Slot = Slot { value: 1 };
+  let mut other: Slot = Slot { value: 10 };
+  let held: &i32 = &slot.value;
+  let seen: i32 = *held;
+
+  slot.valueRef() = 5;
+  slot.valueRef() += seen;
+
+  let otherHeld: &i32 = &other.value;
+
+  slot.valueRef() += *otherHeld;
+  *slot.valueRef() += 1;
+  other.valueRef() = 2;
+
+  if (slot.value != 17 || other.value != 2) {
+    return 1;
+  }
+
+  return 0;
+}

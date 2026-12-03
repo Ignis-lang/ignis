@@ -1,0 +1,21 @@
+// e2e: err
+// A mutable borrow of `slot` is still live when the compound assignment
+// through `valueRef()` borrows `slot` mutably a second time.
+record Slot {
+  public value: i32;
+
+  public valueRef(&mut self): &mut i32 {
+    return &mut self.value;
+  }
+}
+
+function main(): i32 {
+  let mut slot: Slot = Slot { value: 1 };
+  let first: &mut Slot = &mut slot;
+
+  slot.valueRef() += 5;
+
+  first.value = 2;
+
+  return 0;
+}

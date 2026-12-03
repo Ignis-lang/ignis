@@ -1,0 +1,19 @@
+// e2e: err
+// A shared borrow of `slot.value` is still live when the assignment through
+// `valueRef()` borrows `slot` mutably: the same conflict as `slot.value = 5`.
+record Slot {
+  public value: i32;
+
+  public valueRef(&mut self): &mut i32 {
+    return &mut self.value;
+  }
+}
+
+function main(): i32 {
+  let mut slot: Slot = Slot { value: 1 };
+  let held: &i32 = &slot.value;
+
+  slot.valueRef() = 5;
+
+  return *held;
+}
