@@ -1061,12 +1061,12 @@ function lspTestDiagnosticsWithCode(
   return found;
 }
 
-/// The editor analysis stops at `Analyzer::analyzeProgram`, before the capture
-/// pass the compiler driver runs over the HIR, so a capturing closure passed
-/// to a function-typed extern parameter gets no A0217 in the language server
-/// while `ignis check` rejects the same source.
+/// A capturing closure passed to a function-typed extern parameter is rejected
+/// (A0264, the code the driver gives a capturing closure taken as a C function
+/// pointer) by the capture pass the compiler runs over the HIR, so the editor
+/// analysis has to run that pass to report it as `ignis check` does.
 @test
-function lspCaptureDiagnosticLimitationDoesNotReportA0217ForCapturingCallback(): void {
+function lspReportsCaptureDiagnosticForCapturingCallback(): void {
   let source: Path::PathBuf = lspTestProject("capturelimitation");
   let helper: Path::PathBuf = lspTestWrite(
     &source,
@@ -1084,9 +1084,8 @@ function lspCaptureDiagnosticLimitationDoesNotReportA0217ForCapturingCallback():
 
   let files: Vector<FileDiagnostics> = analyzeForDiagnostics(&main, &key, &stdPath, &sources);
 
-  // The helper's unused-variable warning proves the project was analyzed
-  // through the lint phase, so the missing A0217 below is a real gap and not
-  // an analysis that silently did nothing.
+  // The helper's unused-variable warning still arrives with the capture
+  // diagnostic: later passes add to the analyzer's diagnostics.
   let helperText: String = helper.toString();
   let helperDiagnostics: Vector<LspDiagnostic> = lspTestDiagnosticsOf(&files, &helperText);
 
@@ -1099,9 +1098,72 @@ function lspCaptureDiagnosticLimitationDoesNotReportA0217ForCapturingCallback():
 
   Test::assertEq<str>(control.code.toStr(), "A0122");
 
-  // No file carries A0217, although `ignis check` reports it for this exact
-  // source after the HIR capture pass.
-  Test::assertEq<u64>(lspTestDiagnosticsWithCode(&files, "A0217").length(), 0);
+  let captured: Vector<LspDiagnostic> = lspTestDiagnosticsWithCode(&files, "A0264");
+
+  Test::assertEq<u64>(captured.length(), 1);
+
+  let Option::SOME(capture) = captured.get(0) else {
+    Test::fail();
+    return;
+  };
+
+  Test::assertEq<u64>(capture.severity, 1);
+  Test::assertEq<str>(capture.message.toStr(), "a closure taken as a function pointer cannot capture 'direction'");
+  Test::assertEq<u64>(capture.start.line, 10);
+  Test::assertEq<u64>(capture.start.character, 49);
+}
+
+/// A value used after it moved is an ownership error, reported by the borrow
+/// check that runs over the monomorphized HIR. The editor has to show it at
+/// the use, as `ignis check` does.
+@test
+function lspReportsO0001ForUseAfterMove(): void {
+  let source: Path::PathBuf = lspTestProject("usemoved");
+  let main: Path::PathBuf = lspTestWrite(
+    &source,
+    "main.ign",
+    "function consume(text: String): void {\n  let kept: String = text;\n  kept.length();\n}\n\nfunction main(): i32 {\n  let values: String = String::create(\"abc\");\n  consume(values);\n  return values.length() as i32;\n}\n",
+  );
+  let sources: SourceOverrides = SourceOverrides::none();
+  let key: String = analysisKeyOf(&main);
+  let stdPath: Option<String> = lspTestStdPath();
+
+  let files: Vector<FileDiagnostics> = analyzeForDiagnostics(&main, &key, &stdPath, &sources);
+  let moved: Vector<LspDiagnostic> = lspTestDiagnosticsWithCode(&files, "O0001");
+
+  Test::assertEq<u64>(moved.length(), 1);
+
+  let Option::SOME(diagnostic) = moved.get(0) else {
+    Test::fail();
+    return;
+  };
+
+  Test::assertEq<u64>(diagnostic.severity, 1);
+  Test::assertEq<str>(diagnostic.message.toStr(), "Use of moved value 'values'");
+  Test::assertEq<u64>(diagnostic.start.line, 8);
+  Test::assertEq<u64>(diagnostic.start.character, 9);
+  Test::assertEq<u64>(diagnostic.end.line, 8);
+  Test::assertEq<u64>(diagnostic.end.character, 15);
+}
+
+/// A program the analyzer rejected never reaches the later passes, so the
+/// ownership check does not run over a program with a type error.
+@test
+function lspSkipsOwnershipCheckWhenAnalysisFails(): void {
+  let source: Path::PathBuf = lspTestProject("usemovedtypeerror");
+  let main: Path::PathBuf = lspTestWrite(
+    &source,
+    "main.ign",
+    "function consume(text: String): void {\n  text.length();\n}\n\nfunction main(): i32 {\n  let values: String = String::create(\"abc\");\n  consume(values);\n  let wrong: i32 = \"no\";\n  return values.length() as i32;\n}\n",
+  );
+  let sources: SourceOverrides = SourceOverrides::none();
+  let key: String = analysisKeyOf(&main);
+  let stdPath: Option<String> = lspTestStdPath();
+
+  let files: Vector<FileDiagnostics> = analyzeForDiagnostics(&main, &key, &stdPath, &sources);
+
+  Test::assertEq<u64>(lspTestDiagnosticsWithCode(&files, "O0001").length(), 0);
+  Test::assertEq<u64>(lspTestDiagnosticsWithCode(&files, "A0045").length(), 1);
 }
 
 @test

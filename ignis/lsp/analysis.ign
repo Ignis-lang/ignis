@@ -1,13 +1,17 @@
 //! Front-end analysis of a project or single file for the language server,
 //! with open editor buffers standing in for the files on disk.
 //!
-//! Analysis stops after the analyzer (binding, resolution, typechecking,
-//! constant evaluation, checks and lints). Monomorphization, ownership and
-//! code generation never run. Every failure this module can see comes back
-//! as a diagnostic, so the server loop survives it. A panic
-//! inside the front end (`@panic`, `@unreachable` or a failed `unwrap` in the
-//! binder, resolver or typechecker) still ends the process: the selfhost has
-//! no way to catch one.
+//! Analysis runs the analyzer (binding, resolution, typechecking, constant
+//! evaluation, checks and lints) and, when it found no error, the passes
+//! `ignis check` runs over the HIR after it: bound checking, closure capture,
+//! monomorphization and the ownership and borrow check, so the editor shows
+//! the O-codes and A0217 the build reports. Code generation never runs.
+//! Every failure this module can see comes back as a diagnostic, so the server
+//! loop survives it. A panic inside a pass (`@panic`, `@unreachable` or a
+//! failed `unwrap` in the binder, resolver, typechecker or a later pass) still
+//! ends the process: the selfhost has no way to catch one. The later passes
+//! therefore only run over a program the analyzer accepted, and not at all
+//! over HIR that lowering marked with error nodes.
 
 import Analyzer from "@compiler::analyzer";
 import Ast from "@compiler::ast";
@@ -20,6 +24,7 @@ import
   SourceFile,
   SourceMap,
 from "@compiler::diagnostics";
+import Hir from "@compiler::hir";
 import ParseOutput, Parser from "@compiler::parser";
 
 import Path from "std::path";
@@ -37,6 +42,12 @@ import checkUnknownManifestKeys from "../build/manifest";
 import BuildModuleKind, DiscoveredModule, ParseCache, compileFlagsKey from "../build/module_graph";
 import BuildOverrides, DiscoveryResult, Resolver from "../build/resolver";
 import SourceOverrides from "../build/sources";
+
+import Borrowck from "../analyzer/borrowck";
+import Bounds from "../analyzer/bounds";
+import Capture from "../analyzer/capture";
+import Lowering from "../analyzer/lowering";
+import Mono from "../analyzer/mono";
 
 import NavigationIndex, buildNavigationIndex from "./navigation";
 
@@ -98,6 +109,8 @@ record ParsedProgram {
   public infos: Vector<Analyzer::Imports::ModuleInfo>;
   public pending: Vector<PendingDiagnostic>;
   public frontendErrors: u64;
+  /// How many errors the analyzer reported, set by `analyzeParsedModules`.
+  public analysisErrors: u64;
 }
 
 /// The LSP severity of a compiler severity.
@@ -301,6 +314,7 @@ function parseDiscoveredModules(
     infos: Vector::new<Analyzer::Imports::ModuleInfo>(),
     pending: Vector::new<PendingDiagnostic>(),
     frontendErrors: 0,
+    analysisErrors: 0,
   };
   let mut orderIndex: u64 = 0;
 
@@ -394,6 +408,7 @@ function analyzeParsedModules(
 
   while (recordIndex < records.length()) {
     if (let Option::SOME(analysisRecord) = records.get(recordIndex)) {
+      program.analysisErrors += countErrors(&analysisRecord.output.diagnostics);
       collectBag(&analysisRecord.output.diagnostics, &program.files, recordIndex, &mut program.pending);
     }
 
@@ -411,7 +426,121 @@ function analyzeParsedModules(
     sourceIndex += 1;
   }
 
-  return buildNavigationIndex(&program.files, &program.modules, &records, &openPaths, &defStore, &typeStore, &symbols);
+  let navigation: NavigationIndex = buildNavigationIndex(
+    &program.files,
+    &program.modules,
+    &records,
+    &openPaths,
+    &defStore,
+    &typeStore,
+    &symbols,
+  );
+
+  // The later passes add definitions to the stores and rewrite the HIR they
+  // lower, so they run once the navigation data has copied what it needs.
+  if (program.analysisErrors == 0) {
+    collectLaterPassDiagnostics(&mut defStore, &mut typeStore, &mut symbols, program, &records);
+  }
+
+  return navigation;
+}
+
+/// Runs the passes `ignis check` runs after the analyzer, over the modules
+/// `records` analyzed, and adds their diagnostics to `program.pending`: bound
+/// checking, closure capture, monomorphization from the program's roots, and
+/// the ownership and borrow check. The driver's own entry points are used in
+/// its order, so both report the same diagnostics.
+///
+/// Lowering is the one step that can leave error nodes in the HIR, and the
+/// passes after it assume none: when it does, nothing more runs and the
+/// analyzer's diagnostics stand alone.
+function collectLaterPassDiagnostics(
+  defStore: &mut Analyzer::DefinitionStore,
+  typeStore: &mut Analyzer::TypeStore,
+  symbols: &mut Analyzer::SymbolTable,
+  program: &mut ParsedProgram,
+  records: &Vector<Analyzer::ModuleAnalysisRecord>,
+): void {
+  let mut programHir: Hir::HirStore = Hir::HirStore::init();
+  let mut hirDiagnostics: DiagnosticBag = DiagnosticBag::init();
+  let mut moduleIndex: u64 = 0;
+
+  while (moduleIndex < records.length()) {
+    let Option::SOME(analysisRecord) = records.get(moduleIndex) else {
+      break;
+    };
+    let Option::SOME(module) = program.modules.get(moduleIndex) else {
+      break;
+    };
+
+    let moduleNodeStart: u64 = programHir.nodes.length();
+    let moduleBodyStart: u64 = programHir.functionBodies.length();
+
+    Lowering::lowerModuleInto(defStore, typeStore, symbols, module, &analysisRecord.output, &mut programHir);
+
+    // Bounds are judged before closure conversion moves closure bodies into
+    // functions of their own, which no longer see the enclosing function's
+    // type parameters.
+    let boundDiagnostics: DiagnosticBag = Bounds::checkBodies(defStore, typeStore, symbols, &programHir, moduleBodyStart);
+    Analyzer::appendDiagnostics(&mut hirDiagnostics, &boundDiagnostics);
+
+    let captureDiagnostics: DiagnosticBag = Capture::populateModuleClosureCaptures(
+      defStore,
+      typeStore,
+      symbols,
+      &mut programHir,
+      moduleNodeStart,
+    );
+    Analyzer::appendDiagnostics(&mut hirDiagnostics, &captureDiagnostics);
+
+    let closureBoundDiagnostics: DiagnosticBag = Bounds::checkClosureCaptures(
+      defStore,
+      typeStore,
+      symbols,
+      &programHir,
+      moduleBodyStart,
+    );
+    Analyzer::appendDiagnostics(&mut hirDiagnostics, &closureBoundDiagnostics);
+
+    moduleIndex += 1;
+  }
+
+  let rawFunctionDiagnostics: DiagnosticBag = Capture::reportNonCaptureFreeRawFunctions(defStore, typeStore, symbols, &programHir);
+  Analyzer::appendDiagnostics(&mut hirDiagnostics, &rawFunctionDiagnostics);
+
+  collectBag(&hirDiagnostics, &program.files, 0, &mut program.pending);
+
+  if (hasHirErrorNodes(&programHir) || countErrors(&hirDiagnostics) > 0) {
+    return;
+  }
+
+  let noRoots: Vector<u32> = Vector::new<u32>();
+  let monoResult: Mono::MonoOutput = Mono::runWithRoots(defStore, typeStore, symbols, &programHir, false, &noRoots);
+
+  if (Mono::countRemainingGenerics(typeStore, &monoResult.hir) > 0) {
+    return;
+  }
+
+  let checked: Borrowck::BorrowckOutput = Borrowck::checkModule(defStore, typeStore, symbols, &monoResult.hir);
+
+  collectBag(&checked.diagnostics, &program.files, 0, &mut program.pending);
+}
+
+/// True when lowering left an error node in `hir`.
+function hasHirErrorNodes(hir: &Hir::HirStore): boolean {
+  let mut index: u64 = 0;
+
+  while (index < hir.nodes.length()) {
+    if (let Option::SOME(node) = hir.nodes.get(index)) {
+      if (let Hir::HirKind::Error = node.kind) {
+        return true;
+      }
+    }
+
+    index += 1;
+  }
+
+  return false;
 }
 
 /// True when `candidate` holds exactly the diagnostics of `failure`, in the

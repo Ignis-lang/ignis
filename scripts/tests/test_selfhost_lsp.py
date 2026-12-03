@@ -622,6 +622,43 @@ class LanguageServerTest(unittest.TestCase):
     self.server.notify("exit")
     self.assertEqual(self.server.wait(), 0)
 
+  def test_use_after_move_is_published_as_the_build_reports_it(self):
+    # `ignis build` reports O0001 from the ownership check, a pass that runs
+    # after the analyzer; the editor shows it at the same range.
+    source = (
+      "function consume(text: String): void {\n"
+      "  let kept: String = text;\n"
+      "  kept.length();\n"
+      "}\n"
+      "\n"
+      "function main(): i32 {\n"
+      "  let values: String = String::create(\"abc\");\n"
+      "  consume(values);\n"
+      "  return values.length() as i32;\n"
+      "}\n"
+    )
+    uri = self.source_file("main.ign", source)
+    self.server.initialize(self.workspace)
+    self.open_buffer(uri, source)
+    published = self.server.published(uri)
+    self.show("published for use after move", published)
+
+    self.assertEqual(len(published["diagnostics"]), 1, published)
+    diagnostic = published["diagnostics"][0]
+    self.assertEqual(diagnostic["code"], "O0001")
+    self.assertEqual(diagnostic["severity"], 1)
+    self.assertEqual(diagnostic["source"], "ignis")
+    self.assertEqual(diagnostic["message"], "Use of moved value 'values'")
+    self.assertEqual(diagnostic["range"], {"start": {"line": 8, "character": 9}, "end": {"line": 8, "character": 15}})
+
+    fixed = source.replace("consume(values);", "consume(values.clone());")
+    self.server.notify("textDocument/didChange", {
+      "textDocument": {"uri": uri, "version": 2},
+      "contentChanges": [{"text": fixed}],
+    })
+    self.assertEqual(self.server.published(uri)["diagnostics"], [])
+    self.finish(2)
+
   def test_closing_a_document_clears_its_diagnostics(self):
     uri = self.source_file("main.ign", FIXED_SOURCE)
     self.server.initialize(self.workspace)

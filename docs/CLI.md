@@ -448,4 +448,4 @@ Start the Language Server Protocol process.
 ignis lsp
 ```
 
-Known limitation: the language server does not yet report `A0217` for a capturing closure passed to a function-typed extern parameter, nor `A0264` for a capturing closure taken as a function pointer (`fn(A) -> R`). The CLI reaches both in the capture pass it runs over the HIR, a stage the editor analysis does not perform, so run `ignis check` to validate function pointers and FFI boundaries even when the editor is silent.
+The language server reports what `ignis check` reports. After the analyzer it runs bound checking, closure capture, monomorphization and the ownership and borrow check, so the editor shows `O` codes (use after move) and `A0264` (a capturing closure taken as a function pointer). These passes run only when the analyzer found no error, so fix type errors first; a program with errors the analyzer reports shows those alone, as before.
