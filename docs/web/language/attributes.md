@@ -115,8 +115,8 @@ pointer.
 A tracked function used as a closure value reports the location where it was named. Handed to
 C as a `fn` pointer it is called through a wrapper that carries no location, so its panic names
 the `@panic` itself. Freestanding builds ignore the location: their panics keep reporting through
-the `@panicHandler` with the `@panic`'s own file and line. The QBE backend ignores the attribute and
-prints no location.
+the `@panicHandler` with the `@panic`'s own file and line. The QBE backend reports the same locations
+as C.
 
 ## @test
 

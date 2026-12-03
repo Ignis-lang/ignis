@@ -157,6 +157,16 @@ export namespace CodegenQbe {
     return CodegenQbe::qbeIdentifier(CodegenC::mangledName(defStore, symbols, defId));
   }
 
+  /// The wrapper that calls the tracked function `callee` with no caller, for
+  /// the places that call it through a C function pointer.
+  function qbeUntrackedWrapperName(
+    defStore: &mut Analyzer::DefinitionStore,
+    symbols: &mut Analyzer::SymbolTable,
+    callee: Analyzer::DefinitionId,
+  ): String {
+    return CodegenQbe::qbeIdentifier(CodegenC::untrackedWrapperName(defStore, symbols, callee));
+  }
+
   /// The length-safe name of the `_raw` wrapper around a capture-free thunk.
   function qbeRawThunkWrapperName(
     defStore: &mut Analyzer::DefinitionStore,
@@ -815,8 +825,23 @@ export namespace CodegenQbe {
     value: &Lir::ConstValue,
   ): Option<String> {
     return match (value) {
-      Lir::ConstValue::Int(number, _) -> Option::SOME(`${number}`),
-      Lir::ConstValue::UInt(number, _) -> Option::SOME(`${number}`),
+      Lir::ConstValue::Int(number, ty) -> {
+        // The step lowering writes its `1` as an integer literal typed like
+        // the place, so on a float place the integer is a value to convert,
+        // not a bit pattern.
+        if (CodegenQbe::isFloatType(defStore, typeStore, ty)) {
+          return Option::SOME(CodegenQbe::floatBitsText(defStore, typeStore, number as f64, ty));
+        }
+
+        return Option::SOME(`${number}`);
+      },
+      Lir::ConstValue::UInt(number, ty) -> {
+        if (CodegenQbe::isFloatType(defStore, typeStore, ty)) {
+          return Option::SOME(CodegenQbe::floatBitsText(defStore, typeStore, number as f64, ty));
+        }
+
+        return Option::SOME(`${number}`);
+      },
       Lir::ConstValue::Float(number, ty) -> Option::SOME(CodegenQbe::floatBitsText(defStore, typeStore, number, ty)),
       Lir::ConstValue::Bool(flag, _) -> {
         if (flag) {
@@ -2561,8 +2586,16 @@ export namespace CodegenQbe {
       index += 1;
     }
 
-    if (function_.isVariadic) {
+    if (CodegenC::takesCaller(defStore, function_.defId)) {
       if (function_.params.length() > 0) {
+        header.pushStr(", ");
+      }
+
+      header.pushStr("l %caller");
+    }
+
+    if (function_.isVariadic) {
+      if (function_.params.length() > 0 || CodegenC::takesCaller(defStore, function_.defId)) {
         header.pushStr(", ");
       }
 
@@ -2737,6 +2770,7 @@ export namespace CodegenQbe {
     context: &mut CodegenQbe::QbeFuncCtx,
     instruction: &Lir::Instr,
     closures: &CodegenC::ClosureTables,
+    hooks: &mut CodegenC::RuntimeHooks,
   ): void {
     match (instruction) {
       Lir::Instr::Nop -> {},
@@ -2780,7 +2814,7 @@ export namespace CodegenQbe {
         CodegenQbe::qbeEmitAtomic(emitter, defStore, typeStore, symbols, function_, context, &node);
       },
       Lir::Instr::Call(node) -> {
-        CodegenQbe::qbeEmitCall(emitter, defStore, typeStore, symbols, function_, &node);
+        CodegenQbe::qbeEmitCall(emitter, defStore, typeStore, symbols, function_, &node, hooks);
       },
       Lir::Instr::RuntimeCall(_) -> {
         CodegenQbe::failFor(emitter, instruction);
@@ -2839,17 +2873,10 @@ export namespace CodegenQbe {
         CodegenQbe::qbeEmitMaxMin(emitter, defStore, typeStore, &node, false);
       },
       Lir::Instr::PanicMessage(node) -> {
-        // A computed message needs the runtime string layout; only literals
-        // are supported, and this target writes no panic location.
-        if (node.operand.isSome()) {
-          CodegenQbe::failFor(emitter, instruction);
-          return;
-        }
-
-        CodegenQbe::qbeEmitPanic(emitter, &node.message);
+        CodegenQbe::qbeEmitPanicMessage(emitter, defStore, typeStore, symbols, function_, &node, hooks);
       },
-      Lir::Instr::DebugText(_) -> {
-        CodegenQbe::failFor(emitter, instruction);
+      Lir::Instr::DebugText(node) -> {
+        CodegenQbe::qbeEmitDebugText(emitter, defStore, typeStore, symbols, function_, &node);
       },
       Lir::Instr::Drop(node) -> {
         CodegenQbe::qbeEmitDrop(emitter, defStore, typeStore, function_, node.local);
@@ -2867,7 +2894,7 @@ export namespace CodegenQbe {
         CodegenQbe::qbeEmitMarkMoved(emitter, defStore, typeStore, symbols, function_, &node);
       },
       Lir::Instr::GetFieldPtr(node) -> {
-        CodegenQbe::qbeEmitGetFieldPtr(emitter, defStore, typeStore, symbols, function_, &node, closures);
+        CodegenQbe::qbeEmitGetFieldPtr(emitter, defStore, typeStore, symbols, function_, &node, closures, hooks);
       },
       Lir::Instr::InitRecord(node) -> {
         CodegenQbe::qbeEmitInitRecord(emitter, defStore, typeStore, symbols, function_, &node);
@@ -3734,8 +3761,9 @@ export namespace CodegenQbe {
     symbols: &mut Analyzer::SymbolTable,
     function_: &Lir::FunctionLir,
     node: &Lir::InstrCall,
+    hooks: &mut CodegenC::RuntimeHooks,
   ): void {
-    CodegenQbe::qbeEmitReceiverGuard(emitter, defStore, typeStore, symbols, function_, node);
+    CodegenQbe::qbeEmitReceiverGuard(emitter, defStore, typeStore, symbols, function_, node, hooks);
 
     let name: String = CodegenQbe::qbeMangledName(defStore, symbols, node.callee);
     let mut args: Vector<String> = Vector::new<String>();
@@ -3753,6 +3781,19 @@ export namespace CodegenQbe {
       }
 
       index += 1;
+    }
+
+    // A tracked callee takes where it was called from last: the location of
+    // this call, or the one this function was itself called from when it is
+    // tracked too.
+    if (CodegenC::takesCaller(defStore, node.callee)) {
+      if (CodegenC::takesCaller(defStore, function_.defId)) {
+        args.push(String::create("l %caller"));
+      } else {
+        let location: String = CodegenQbe::qbeLocationSymbol(emitter, hooks, node.site);
+
+        args.push(`l ${location.toStr()}`);
+      }
     }
 
     // Typed extern wrappers do not retain the C prototype's variadic flag.
@@ -4484,6 +4525,10 @@ export namespace CodegenQbe {
       args.push(`l ${hasher.toStr()}`);
     }
 
+    if (CodegenC::takesCaller(defStore, method)) {
+      args.push(String::create("l 0"));
+    }
+
     let noPrefix: String = String::create("");
 
     CodegenQbe::qbeCallLine(emitter, defStore, typeStore, symbols, &name, &args, &noPrefix);
@@ -4575,27 +4620,6 @@ export namespace CodegenQbe {
 
     emitter.out.pushStr(line.toStr());
     CodegenQbe::qbeNormalizeInPlace(emitter, defStore, typeStore, resolved, &dest);
-  }
-
-  /// A panic prints its message over `dprintf(2, ...)` and exits with the
-  /// runtime's panic code; no runtime symbols are needed.
-  function qbeEmitPanic(emitter: &mut CodegenQbe::Emitter, message: &String): void {
-    let format: String = String::create("panic: %s\n");
-
-    if (!emitter.hasPanicFormat) {
-      emitter.hasPanicFormat = true;
-      CodegenQbe::internString(emitter, &format);
-    }
-
-    let formatSymbol: String = CodegenQbe::internString(emitter, &format);
-    let messageSymbol: String = CodegenQbe::internString(emitter, message);
-
-    let print: String = `    call $dprintf(w 2, l ${formatSymbol.toStr()}, ..., l ${messageSymbol.toStr()})\n`;
-    let exit: String = `    call $exit(w 101)\n`;
-
-    emitter.out.pushStr(print.toStr());
-
-    emitter.out.pushStr(exit.toStr());
   }
 
   /// The internal symbol of the helper that marks a value moved-from, so a
@@ -4764,8 +4788,10 @@ export namespace CodegenQbe {
     if (let Option::SOME(methodId) = methodOpt) {
       let name: String = CodegenQbe::qbeMangledName(defStore, symbols, methodId);
 
+      let extra: String = CodegenQbe::qbeNoCallerArgument(defStore, methodId);
+
       if (!guarded) {
-        body.pushStr(`    call $${name.toStr()}(l ${address.toStr()})\n`.toStr());
+        body.pushStr(`    call $${name.toStr()}(l ${address.toStr()}${extra.toStr()})\n`.toStr());
         return;
       }
 
@@ -4785,7 +4811,7 @@ export namespace CodegenQbe {
       body.pushStr(`    ${cond.toStr()} =w ceqw ${state.toStr()}, 0\n`.toStr());
       body.pushStr(`    jnz ${cond.toStr()}, ${liveLabel.toStr()}, ${endLabel.toStr()}\n`.toStr());
       body.pushStr(`${liveLabel.toStr()}\n`.toStr());
-      body.pushStr(`    call $${name.toStr()}(l ${address.toStr()})\n`.toStr());
+      body.pushStr(`    call $${name.toStr()}(l ${address.toStr()}${extra.toStr()})\n`.toStr());
       body.pushStr(`    storeb 1, ${statePtr.toStr()}\n`.toStr());
       body.pushStr(`    jmp ${endLabel.toStr()}\n`.toStr());
       body.pushStr(`${endLabel.toStr()}\n`.toStr());
@@ -5255,6 +5281,7 @@ export namespace CodegenQbe {
     symbols: &mut Analyzer::SymbolTable,
     function_: &Lir::FunctionLir,
     node: &Lir::InstrCall,
+    hooks: &mut CodegenC::RuntimeHooks,
   ): void {
     let mut ownerOpt: Option<Analyzer::DefinitionId> = Option::NONE;
 
@@ -5281,8 +5308,10 @@ export namespace CodegenQbe {
     };
 
     let name: String = CodegenQbe::qbeGuardName(owner);
+    let site: SourceSpan = CodegenC::operandSpan(function_, receiver);
+    let location: String = CodegenQbe::qbeLocationSymbol(emitter, hooks, site);
 
-    emitter.out.pushStr(`    call $${name.toStr()}(l ${address.toStr()})\n`.toStr());
+    emitter.out.pushStr(`    call $${name.toStr()}(l ${address.toStr()}, l ${location.toStr()})\n`.toStr());
   }
 
   /// One `ignis_drop_guard_t<id>` helper per nominal whose drop-state byte is
@@ -5314,12 +5343,12 @@ export namespace CodegenQbe {
       };
 
       let name: String = CodegenQbe::qbeGuardName(owner);
-      let format: String = String::create("panic: %s\n");
+      let format: String = String::create("panic at %s: %s\n");
       let formatSymbol: String = CodegenQbe::internString(emitter, &format);
       let message: String = String::create("use of dropped value");
       let messageSymbol: String = CodegenQbe::internString(emitter, &message);
 
-      emitter.out.pushStr(`function $${name.toStr()}(l %base) {\n`.toStr());
+      emitter.out.pushStr(`function $${name.toStr()}(l %base, l %location) {\n`.toStr());
       emitter.out.pushStr("@start\n");
 
       let pointer: String = CodegenQbe::freshTemp(emitter);
@@ -5329,7 +5358,7 @@ export namespace CodegenQbe {
       emitter.out.pushStr(`    ${state.toStr()} =w loadub ${pointer.toStr()}\n`.toStr());
       emitter.out.pushStr(`    jnz ${state.toStr()}, @dropped, @live\n`.toStr());
       emitter.out.pushStr("@dropped\n");
-      emitter.out.pushStr(`    call $dprintf(w 2, l ${formatSymbol.toStr()}, ..., l ${messageSymbol.toStr()})\n`.toStr());
+      emitter.out.pushStr(`    call $dprintf(w 2, l ${formatSymbol.toStr()}, ..., l %location, l ${messageSymbol.toStr()})\n`.toStr());
       emitter.out.pushStr("    call $exit(w 101)\n");
       emitter.out.pushStr("    hlt\n");
       emitter.out.pushStr("@live\n");
@@ -5819,6 +5848,7 @@ export namespace CodegenQbe {
     function_: &Lir::FunctionLir,
     node: &Lir::InstrGetFieldPtr,
     closures: &CodegenC::ClosureTables,
+    hooks: &mut CodegenC::RuntimeHooks,
   ): void {
     let Option::SOME(baseType) = CodegenQbe::operandType(defStore, function_, &node.base) else {
       CodegenQbe::failNamed(emitter, "GetFieldPtr");
@@ -5858,8 +5888,10 @@ export namespace CodegenQbe {
     // C emitter's field guard does.
     if (let Option::SOME(owner) = CodegenC::resolveDroppableRecord(defStore, typeStore, baseType)) {
       let guard: String = CodegenQbe::qbeGuardName(owner);
+      let site: SourceSpan = CodegenC::operandSpan(function_, &node.base);
+      let location: String = CodegenQbe::qbeLocationSymbol(emitter, hooks, site);
 
-      emitter.out.pushStr(`    call $${guard.toStr()}(l ${baseAddress.toStr()})\n`.toStr());
+      emitter.out.pushStr(`    call $${guard.toStr()}(l ${baseAddress.toStr()}, l ${location.toStr()})\n`.toStr());
     }
 
     let offset: u64 = CodegenQbe::fieldOffset(emitter, defStore, typeStore, recordDef, node.fieldIndex);
@@ -6281,7 +6313,9 @@ export namespace CodegenQbe {
         let name: String = CodegenQbe::qbeMangledName(defStore, symbols, methodId);
         let call: String = CodegenQbe::freshTemp(emitter);
 
-        emitter.out.pushStr(`    ${call.toStr()} =w call $${name.toStr()}(l ${left.toStr()}, l ${right.toStr()})\n`.toStr());
+        let extra: String = CodegenQbe::qbeNoCallerArgument(defStore, methodId);
+
+        emitter.out.pushStr(`    ${call.toStr()} =w call $${name.toStr()}(l ${left.toStr()}, l ${right.toStr()}${extra.toStr()})\n`.toStr());
         emitter.out.pushStr(`    %t${node.dest.raw()} =w extub ${call.toStr()}\n`.toStr());
       },
     };
@@ -6594,6 +6628,8 @@ export namespace CodegenQbe {
 
     if (node.viaThunk) {
       target = CodegenQbe::qbeRawThunkWrapperName(defStore, symbols, node.callee);
+    } else if (CodegenC::takesCaller(defStore, node.callee)) {
+      target = CodegenQbe::qbeUntrackedWrapperName(defStore, symbols, node.callee);
     }
 
     emitter.out.pushStr(`    %t${node.dest.raw()} =l copy $${target.toStr()}\n`.toStr());
@@ -6641,6 +6677,7 @@ export namespace CodegenQbe {
   ): void {
     let mut thunks: Vector<u32> = Vector::new<u32>();
     let mut rawTypes: Vector<u32> = Vector::new<u32>();
+    let mut untracked: Vector<u32> = Vector::new<u32>();
     let mut functionIndex: u64 = 0;
 
     while (functionIndex < program.functions.length()) {
@@ -6665,6 +6702,13 @@ export namespace CodegenQbe {
               if (node.viaThunk && !CodegenC::containsRaw(&mut thunks, node.callee.raw())) {
                 thunks.push(node.callee.raw());
               }
+
+              // A C function pointer is called with the declared parameters
+              // only, so a tracked function behind one needs a wrapper that
+              // passes it no caller.
+              if (!node.viaThunk && CodegenC::takesCaller(defStore, node.callee) && !CodegenC::containsRaw(&mut untracked, node.callee.raw())) {
+                untracked.push(node.callee.raw());
+              }
             }
 
             if (let Lir::Instr::RawToClosure(node) = instruction) {
@@ -6683,7 +6727,7 @@ export namespace CodegenQbe {
       functionIndex += 1;
     }
 
-    if (thunks.isEmpty() && rawTypes.isEmpty()) {
+    if (thunks.isEmpty() && rawTypes.isEmpty() && untracked.isEmpty()) {
       return;
     }
 
@@ -6759,6 +6803,75 @@ export namespace CodegenQbe {
       }
 
       thunkIndex += 1;
+    }
+
+    let mut untrackedIndex: u64 = 0;
+
+    while (untrackedIndex < untracked.length()) {
+      let Option::SOME(raw) = untracked.get(untrackedIndex) else {
+        untrackedIndex += 1;
+        continue;
+      };
+
+      untrackedIndex += 1;
+
+      let callee: Analyzer::DefinitionId = Id::fromRaw<Analyzer::DefinitionTag>(*raw);
+      let Option::SOME(calleeFunction) = program.functions.get(callee) else {
+        continue;
+      };
+
+      let wrapper: String = CodegenQbe::qbeUntrackedWrapperName(defStore, symbols, callee);
+      let calleeName: String = CodegenQbe::qbeMangledName(defStore, symbols, callee);
+      let returnText: String = CodegenQbe::qbeTypeText(emitter, defStore, typeStore, symbols, calleeFunction.returnType);
+
+      if (emitter.error.isSome()) {
+        return;
+      }
+
+      let mut header: String = `function ${returnText.toStr()}$${wrapper.toStr()}(`;
+      let mut args: Vector<String> = Vector::new<String>();
+      let mut paramIndex: u64 = 0;
+
+      while (paramIndex < calleeFunction.params.length()) {
+        let mut paramType: Option<Analyzer::TypeId> = Option::NONE;
+
+        if (let Option::SOME(paramDef) = calleeFunction.params.get(paramIndex)) {
+          if (let Option::SOME(Analyzer::Definition::Variable(variableDef)) = defStore.get(*paramDef)) {
+            paramType = Option::SOME(variableDef.declaredType);
+          }
+        }
+
+        let Option::SOME(foundType) = paramType else {
+          CodegenQbe::failNamed(emitter, "MakeRawFunction");
+          return;
+        };
+
+        if (paramIndex > 0) {
+          header.pushStr(", ");
+        }
+
+        let text: String = CodegenQbe::qbeParameterPrefix(emitter, defStore, typeStore, symbols, foundType);
+        let tempName: String = `%t${paramIndex}`;
+
+        header.pushStr(`${text.toStr()}${tempName.toStr()}`.toStr());
+        args.push(`${text.toStr()}${tempName.toStr()}`);
+        paramIndex += 1;
+      }
+
+      args.push(String::create("l 0"));
+      header.pushStr(") {\n@start\n");
+      emitter.out.pushStr(header.toStr());
+
+      let destinationName: String = String::create("%r");
+      let prefix: String = CodegenQbe::qbeCallDestinationPrefix(emitter, defStore, typeStore, symbols, calleeFunction.returnType, &destinationName);
+
+      CodegenQbe::qbeCallLine(emitter, defStore, typeStore, symbols, &calleeName, &args, &prefix);
+
+      if (CodegenC::isVoidType(typeStore, calleeFunction.returnType)) {
+        emitter.out.pushStr("    ret\n}\n\n");
+      } else {
+        emitter.out.pushStr("    ret %r\n}\n\n");
+      }
     }
 
     let mut rawIndex: u64 = 0;
@@ -6947,6 +7060,7 @@ export namespace CodegenQbe {
     function_: &Lir::FunctionLir,
     externalSymbols: &Vector<u32>,
     closures: &CodegenC::ClosureTables,
+    hooks: &mut CodegenC::RuntimeHooks,
   ): boolean {
     if (CodegenC::isExternFunction(defStore, function_.defId)) {
       return false;
@@ -7003,7 +7117,7 @@ export namespace CodegenQbe {
           continue;
         };
 
-        CodegenQbe::qbeEmitInstruction(emitter, defStore, typeStore, symbols, function_, &mut context, instruction, closures);
+        CodegenQbe::qbeEmitInstruction(emitter, defStore, typeStore, symbols, function_, &mut context, instruction, closures, hooks);
         if (CodegenQbe::instructionDiverges(defStore, typeStore, instruction)) {
           diverged = true;
           break;
@@ -7059,8 +7173,12 @@ export namespace CodegenQbe {
     let name: String = CodegenQbe::qbeMangledName(defStore, symbols, entryDef);
     let mut callBody: String = `call $${name.toStr()}()`;
 
+    if (CodegenC::takesCaller(defStore, entryDef)) {
+      callBody = `call $${name.toStr()}(l 0)`;
+    }
+
     if (entry.params.length() == 2) {
-      callBody = `call $${name.toStr()}(w %argc, l %argv)`;
+      callBody = `call $${name.toStr()}(w %argc, l %argv${CodegenQbe::qbeNoCallerArgument(defStore, entryDef).toStr()})`;
     }
 
     let mut body: String = String::create("");
@@ -7285,6 +7403,921 @@ export namespace CodegenQbe {
     return reachable;
   }
 
+  /// The data symbol of the text `file:line:column` that names where `site`
+  /// is, spelled as the C backend's panic locations are.
+  function qbeLocationSymbol(
+    emitter: &mut CodegenQbe::Emitter,
+    hooks: &mut CodegenC::RuntimeHooks,
+    site: SourceSpan,
+  ): String {
+    let text: String = CodegenC::locationText(hooks, site);
+
+    return CodegenQbe::internString(emitter, &text);
+  }
+
+  /// The trailing `, l 0` argument of a call the compiler generates to
+  /// `callee`, which carries no caller: nothing for an untracked function.
+  function qbeNoCallerArgument(
+    defStore: &mut Analyzer::DefinitionStore,
+    callee: Analyzer::DefinitionId,
+  ): String {
+    if (CodegenC::takesCaller(defStore, callee)) {
+      return String::create(", l 0");
+    }
+
+    return String::create("");
+  }
+
+  /// A panic prints `panic at <file>:<line>:<column>: <message>` over
+  /// `dprintf(2, ...)` and exits with the runtime's panic code, as the C
+  /// emitter does. A user `@panic` inside a `@trackCaller` function reports the
+  /// location its caller passed unless that is null, which is a call the
+  /// compiler generated.
+  function qbeEmitPanicMessage(
+    emitter: &mut CodegenQbe::Emitter,
+    defStore: &mut Analyzer::DefinitionStore,
+    typeStore: &mut Analyzer::TypeStore,
+    symbols: &mut Analyzer::SymbolTable,
+    function_: &Lir::FunctionLir,
+    node: &Lir::InstrPanicMessage,
+    hooks: &mut CodegenC::RuntimeHooks,
+  ): void {
+    let own: String = CodegenQbe::qbeLocationSymbol(emitter, hooks, node.span);
+    let mut location: String = own.clone();
+
+    if (node.trackCaller && CodegenC::takesCaller(defStore, function_.defId)) {
+      let chosen: String = CodegenQbe::freshTemp(emitter);
+      let useCaller: String = CodegenQbe::freshLabel(emitter);
+      let done: String = CodegenQbe::freshLabel(emitter);
+
+      emitter.out.pushStr(`    ${chosen.toStr()} =l copy ${own.toStr()}\n`.toStr());
+      emitter.out.pushStr(`    jnz %caller, ${useCaller.toStr()}, ${done.toStr()}\n`.toStr());
+      emitter.out.pushStr(`${useCaller.toStr()}\n`.toStr());
+      emitter.out.pushStr(`    ${chosen.toStr()} =l copy %caller\n`.toStr());
+      emitter.out.pushStr(`    jmp ${done.toStr()}\n`.toStr());
+      emitter.out.pushStr(`${done.toStr()}\n`.toStr());
+      location = chosen;
+    }
+
+    let mut format: String = String::create("panic at %s: %s\n");
+    let mut arguments: String = String::new();
+
+    if (let Option::SOME(operand) = &node.operand) {
+      let Option::SOME(value) = CodegenQbe::valueOperand(emitter, defStore, typeStore, symbols, function_, &operand) else {
+        return;
+      };
+
+      if (node.operandIsString) {
+        let Option::SOME(operandType) = CodegenQbe::operandType(defStore, function_, &operand) else {
+          CodegenQbe::failNamed(emitter, "PanicMessage");
+          return;
+        };
+
+        let resolved: Analyzer::TypeId = CodegenQbe::resolveType(defStore, typeStore, operandType);
+        let Option::SOME(Analyzer::Type::Record(stringRecord)) = typeStore.get(resolved) else {
+          CodegenQbe::failNamed(emitter, "PanicMessage");
+          return;
+        };
+
+        let dataOffset: u64 = CodegenQbe::fieldOffset(emitter, defStore, typeStore, stringRecord, 0);
+        let lengthOffset: u64 = CodegenQbe::fieldOffset(emitter, defStore, typeStore, stringRecord, 1);
+
+        if (emitter.error.isSome()) {
+          return;
+        }
+
+        let dataField: String = CodegenQbe::qbeAddressOffset(emitter, &value, dataOffset);
+        let lengthField: String = CodegenQbe::qbeAddressOffset(emitter, &value, lengthOffset);
+        let data: String = CodegenQbe::freshTemp(emitter);
+        let wideLength: String = CodegenQbe::freshTemp(emitter);
+        let length: String = CodegenQbe::freshTemp(emitter);
+
+        emitter.out.pushStr(`    ${data.toStr()} =l loadl ${dataField.toStr()}\n`.toStr());
+        emitter.out.pushStr(`    ${wideLength.toStr()} =l loadl ${lengthField.toStr()}\n`.toStr());
+        emitter.out.pushStr(`    ${length.toStr()} =w copy ${wideLength.toStr()}\n`.toStr());
+
+        format = String::create("panic at %s: %.*s\n");
+        arguments = `, w ${length.toStr()}, l ${data.toStr()}`;
+      } else {
+        arguments = `, l ${value.toStr()}`;
+      }
+    } else {
+      let message: String = CodegenQbe::internString(emitter, &node.message);
+
+      arguments = `, l ${message.toStr()}`;
+    }
+
+    let formatSymbol: String = CodegenQbe::internString(emitter, &format);
+
+    emitter.out.pushStr(`    call $dprintf(w 2, l ${formatSymbol.toStr()}, ..., l ${location.toStr()}${arguments.toStr()})\n`.toStr());
+    emitter.out.pushStr("    call $exit(w 101)\n");
+  }
+
+  /// `DebugText`: the `str` the helper of the type writes, over a buffer the
+  /// next debug text overwrites.
+  function qbeEmitDebugText(
+    emitter: &mut CodegenQbe::Emitter,
+    defStore: &mut Analyzer::DefinitionStore,
+    typeStore: &mut Analyzer::TypeStore,
+    symbols: &mut Analyzer::SymbolTable,
+    function_: &Lir::FunctionLir,
+    node: &Lir::InstrDebugText,
+  ): void {
+    let Option::SOME(source) = CodegenQbe::valueOperand(emitter, defStore, typeStore, symbols, function_, &node.source) else {
+      return;
+    };
+
+    let entry: String = `ignis_debug_text_t${node.ty.raw()}`;
+
+    emitter.out.pushStr(`    %t${node.dest.raw()} =l call $${entry.toStr()}(l ${source.toStr()})\n`.toStr());
+  }
+
+  function qbeInternText(emitter: &mut CodegenQbe::Emitter, text: str): String {
+    let plain: String = String::create(text);
+
+    return CodegenQbe::internString(emitter, &plain);
+  }
+
+  function qbeDebugTextCall(emitter: &mut CodegenQbe::Emitter, body: &mut String, text: str): void {
+    let plain: String = String::create(text);
+    let symbol: String = CodegenQbe::internString(emitter, &plain);
+
+    body.pushStr(`    call $ignis_debug_text(l ${symbol.toStr()})\n`.toStr());
+  }
+
+  /// Queues the helper of `typeId` once and answers its symbol.
+  function qbeRequestDebugHelper(queue: &mut Vector<u32>, typeId: Analyzer::TypeId): String {
+    if (!CodegenC::containsRaw(queue, typeId.raw())) {
+      queue.push(typeId.raw());
+    }
+
+    return `ignis_debug_t${typeId.raw()}`;
+  }
+
+  /// The body of `ignis_debug_t<id>(l %value)`: the statements that write the
+  /// debug text of the `typeId` value `%value` points at, as the C emitter's
+  /// helpers do. The helpers of the parts are queued on `queue`.
+  function qbeDebugHelperBody(
+    emitter: &mut CodegenQbe::Emitter,
+    defStore: &mut Analyzer::DefinitionStore,
+    typeStore: &mut Analyzer::TypeStore,
+    symbols: &mut Analyzer::SymbolTable,
+    queue: &mut Vector<u32>,
+    typeId: Analyzer::TypeId,
+  ): String {
+    let resolved: Analyzer::TypeId = CodegenQbe::resolveType(defStore, typeStore, typeId);
+
+    // 1 signed, 2 unsigned, 3 f32, 4 f64, 5 boolean, 6 char, 7 str, 8 pointer,
+    // 9 reference, 10 record, 11 enum, 0 anything else.
+    let mut kind: u64 = 0;
+    let mut loadText: str = "loadl";
+    let mut loadClass: str = "l";
+    let mut widenText: str = "";
+    let mut inner: Analyzer::TypeId = resolved;
+    let mut nominal: Analyzer::DefinitionId = Id::fromRaw<Analyzer::DefinitionTag>(0);
+
+    if (let Option::SOME(typeNode) = typeStore.get(resolved)) {
+      match (typeNode) {
+        Analyzer::Type::I8 -> {
+          kind = 1;
+          loadText = "loadsb";
+          loadClass = "w";
+          widenText = "extsw";
+        },
+        Analyzer::Type::I16 -> {
+          kind = 1;
+          loadText = "loadsh";
+          loadClass = "w";
+          widenText = "extsw";
+        },
+        Analyzer::Type::I32 -> {
+          kind = 1;
+          loadText = "loadsw";
+          loadClass = "w";
+          widenText = "extsw";
+        },
+        Analyzer::Type::I64 -> {
+          kind = 1;
+        },
+        Analyzer::Type::U8 -> {
+          kind = 2;
+          loadText = "loadub";
+          loadClass = "w";
+          widenText = "extuw";
+        },
+        Analyzer::Type::U16 -> {
+          kind = 2;
+          loadText = "loaduh";
+          loadClass = "w";
+          widenText = "extuw";
+        },
+        Analyzer::Type::U32 -> {
+          kind = 2;
+          loadText = "loaduw";
+          loadClass = "w";
+          widenText = "extuw";
+        },
+        Analyzer::Type::U64 -> {
+          kind = 2;
+        },
+        Analyzer::Type::F32 -> {
+          kind = 3;
+        },
+        Analyzer::Type::F64 -> {
+          kind = 4;
+        },
+        Analyzer::Type::BOOLEAN -> {
+          kind = 5;
+        },
+        Analyzer::Type::CHAR -> {
+          kind = 6;
+        },
+        Analyzer::Type::STR | Analyzer::Type::STATIC_STR -> {
+          kind = 7;
+        },
+        Analyzer::Type::Pointer(_) -> {
+          kind = 8;
+        },
+        Analyzer::Type::Reference(referenceType) -> {
+          kind = 9;
+          inner = referenceType.referent;
+        },
+        Analyzer::Type::Record(recordDef) -> {
+          kind = 10;
+          nominal = recordDef;
+        },
+        Analyzer::Type::Enum(enumDef) -> {
+          kind = 11;
+          nominal = enumDef;
+        },
+        _ -> {},
+      };
+    }
+
+    let mut body: String = String::new();
+
+    if (kind == 0) {
+      let typeName: String = String::create(typeStore.nameOfResolved(typeId, &*defStore, &*symbols).toStr());
+
+      CodegenQbe::qbeDebugTextCall(emitter, &mut body, `<${typeName.toStr()}>`.toStr());
+      return body;
+    }
+
+    if (kind == 1 || kind == 2) {
+      let mut wide: String = String::create("%value");
+
+      body.pushStr(`    %loaded =${loadClass} ${loadText} %value\n`.toStr());
+      wide = String::create("%loaded");
+
+      if (String::create(widenText).length() > 0) {
+        body.pushStr(`    %wide =l ${widenText} %loaded\n`.toStr());
+        wide = String::create("%wide");
+      }
+
+      if (kind == 1) {
+        body.pushStr(`    call $ignis_debug_signed(l ${wide.toStr()})\n`.toStr());
+      } else {
+        body.pushStr(`    call $ignis_debug_unsigned(l ${wide.toStr()})\n`.toStr());
+      }
+    } else if (kind == 3) {
+      body.pushStr("    %loaded =s loads %value\n");
+      body.pushStr("    %wide =d exts %loaded\n");
+      body.pushStr("    call $ignis_debug_float(d %wide, w 1)\n");
+    } else if (kind == 4) {
+      body.pushStr("    %loaded =d loadd %value\n");
+      body.pushStr("    call $ignis_debug_float(d %loaded, w 0)\n");
+    } else if (kind == 5) {
+      body.pushStr("    %loaded =w loadub %value\n");
+      body.pushStr("    jnz %loaded, @isTrue, @isFalse\n");
+      body.pushStr("@isTrue\n");
+      CodegenQbe::qbeDebugTextCall(emitter, &mut body, "true");
+      body.pushStr("    ret\n");
+      body.pushStr("@isFalse\n");
+      CodegenQbe::qbeDebugTextCall(emitter, &mut body, "false");
+    } else if (kind == 6) {
+      body.pushStr("    %loaded =w loaduw %value\n");
+      body.pushStr("    call $ignis_debug_char(w %loaded)\n");
+    } else if (kind == 7) {
+      let empty: String = CodegenQbe::qbeInternText(emitter, "");
+
+      body.pushStr("    %text =l loadl %value\n");
+      body.pushStr("    jnz %text, @hasText, @noText\n");
+      body.pushStr("@noText\n");
+      body.pushStr(`    %text =l copy ${empty.toStr()}\n`.toStr());
+      body.pushStr("    jmp @hasText\n");
+      body.pushStr("@hasText\n");
+      body.pushStr("    %length =l call $strlen(l %text)\n");
+      body.pushStr("    call $ignis_debug_quoted(l %text, l %length)\n");
+    } else if (kind == 8) {
+      body.pushStr("    %loaded =l loadl %value\n");
+      body.pushStr("    call $ignis_debug_pointer(l %loaded)\n");
+    } else if (kind == 9) {
+      let helper: String = CodegenQbe::qbeRequestDebugHelper(queue, inner);
+
+      body.pushStr("    %referent =l loadl %value\n");
+      body.pushStr("    jnz %referent, @live, @null\n");
+      body.pushStr("@live\n");
+      body.pushStr(`    call $${helper.toStr()}(l %referent)\n`.toStr());
+      body.pushStr("    ret\n");
+      body.pushStr("@null\n");
+      CodegenQbe::qbeDebugTextCall(emitter, &mut body, "null");
+    } else if (kind == 10) {
+      CodegenQbe::qbeDebugRecordBody(emitter, defStore, typeStore, symbols, queue, &mut body, nominal);
+    } else {
+      CodegenQbe::qbeDebugEnumBody(emitter, defStore, typeStore, symbols, queue, &mut body, nominal);
+    }
+
+    return body;
+  }
+
+  /// The body for the record `recordId`. The standard library's `String` is
+  /// written as the quoted text it holds, not as its fields.
+  function qbeDebugRecordBody(
+    emitter: &mut CodegenQbe::Emitter,
+    defStore: &mut Analyzer::DefinitionStore,
+    typeStore: &mut Analyzer::TypeStore,
+    symbols: &mut Analyzer::SymbolTable,
+    queue: &mut Vector<u32>,
+    body: &mut String,
+    recordId: Analyzer::DefinitionId,
+  ): void {
+    let valueName: String = String::create("%value");
+
+    if (defStore.isStdString(recordId)) {
+      let dataOffset: u64 = CodegenQbe::fieldOffset(emitter, defStore, typeStore, recordId, 0);
+      let lengthOffset: u64 = CodegenQbe::fieldOffset(emitter, defStore, typeStore, recordId, 1);
+      let dataField: String = CodegenQbe::qbeBodyOffset(body, &valueName, dataOffset, &mut emitter.fresh);
+      let lengthField: String = CodegenQbe::qbeBodyOffset(body, &valueName, lengthOffset, &mut emitter.fresh);
+
+      body.pushStr(`    %data =l loadl ${dataField.toStr()}\n`.toStr());
+      body.pushStr(`    %length =l loadl ${lengthField.toStr()}\n`.toStr());
+      body.pushStr("    call $ignis_debug_quoted(l %data, l %length)\n");
+      return;
+    }
+
+    let mut recordName: String = String::create("?");
+    let mut fields: Vector<Analyzer::DefinitionId> = Vector::new<Analyzer::DefinitionId>();
+
+    if (let Option::SOME(Analyzer::Definition::Record(recordDef)) = defStore.get(recordId)) {
+      fields = CodegenC::copyDefIds(&recordDef.fields);
+    }
+
+    // An instance of a generic record is named as the record was written, not
+    // by the mangled name its instantiation gets.
+    let mut writtenId: Analyzer::DefinitionId = recordId;
+
+    if (let Option::SOME(origin) = defStore.symbolOriginOf(recordId)) {
+      if (let Analyzer::SymbolOrigin::Instance(instance) = origin) {
+        writtenId = instance.generic;
+      }
+    }
+
+    if (let Option::SOME(Analyzer::Definition::Record(writtenDef)) = defStore.get(writtenId)) {
+      if (let Option::SOME(text) = symbols.resolve(writtenDef.name)) {
+        recordName = String::create(text);
+      }
+    }
+
+    if (fields.length() == 0) {
+      CodegenQbe::qbeDebugTextCall(emitter, body, `${recordName.toStr()} {}`.toStr());
+      return;
+    }
+
+    CodegenQbe::qbeDebugTextCall(emitter, body, `${recordName.toStr()} { `.toStr());
+
+    let mut written: u64 = 0;
+    let mut fieldIndex: u64 = 0;
+
+    while (fieldIndex < fields.length()) {
+      let Option::SOME(fieldId) = fields.get(fieldIndex) else {
+        fieldIndex += 1;
+        continue;
+      };
+
+      fieldIndex += 1;
+
+      let Option::SOME(Analyzer::Definition::Field(fieldDef)) = defStore.get(*fieldId) else {
+        continue;
+      };
+
+      let mut fieldName: String = String::create("?");
+
+      if (let Option::SOME(text) = symbols.resolve(fieldDef.name)) {
+        fieldName = String::create(text);
+      }
+
+      let helper: String = CodegenQbe::qbeRequestDebugHelper(queue, fieldDef.fieldType);
+      let offset: u64 = CodegenQbe::fieldOffset(emitter, defStore, typeStore, recordId, fieldDef.index as u64);
+
+      if (emitter.error.isSome()) {
+        return;
+      }
+
+      let address: String = CodegenQbe::qbeBodyOffset(body, &valueName, offset, &mut emitter.fresh);
+
+      if (written > 0) {
+        CodegenQbe::qbeDebugTextCall(emitter, body, ", ");
+      }
+
+      CodegenQbe::qbeDebugTextCall(emitter, body, `${fieldName.toStr()}: `.toStr());
+      body.pushStr(`    call $${helper.toStr()}(l ${address.toStr()})\n`.toStr());
+      written += 1;
+    }
+
+    CodegenQbe::qbeDebugTextCall(emitter, body, " }");
+  }
+
+  /// The body for the enum `enumId`: a dispatch on the tag that writes the
+  /// variant's name and, when it carries any, its payload.
+  function qbeDebugEnumBody(
+    emitter: &mut CodegenQbe::Emitter,
+    defStore: &mut Analyzer::DefinitionStore,
+    typeStore: &mut Analyzer::TypeStore,
+    symbols: &mut Analyzer::SymbolTable,
+    queue: &mut Vector<u32>,
+    body: &mut String,
+    enumId: Analyzer::DefinitionId,
+  ): void {
+    let mut variants: Vector<Analyzer::DefinitionId> = Vector::new<Analyzer::DefinitionId>();
+
+    if (let Option::SOME(Analyzer::Definition::Enum(enumDef)) = defStore.get(enumId)) {
+      variants = CodegenC::copyDefIds(&enumDef.variants);
+    }
+
+    let valueName: String = String::create("%value");
+
+    body.pushStr("    %tag =w loaduw %value\n");
+
+    let mut variantIndex: u64 = 0;
+
+    while (variantIndex < variants.length()) {
+      let Option::SOME(variantId) = variants.get(variantIndex) else {
+        variantIndex += 1;
+        continue;
+      };
+
+      let ordinal: u64 = variantIndex;
+      variantIndex += 1;
+
+      let Option::SOME(Analyzer::Definition::Variant(variantDef)) = defStore.get(*variantId) else {
+        continue;
+      };
+
+      let mut variantName: String = String::create("?");
+
+      if (let Option::SOME(text) = symbols.resolve(variantDef.name)) {
+        variantName = String::create(text);
+      }
+
+      let tagValue: u32 = variantDef.tagValue;
+      let mut payloadTypes: Vector<Analyzer::TypeId> = Vector::new<Analyzer::TypeId>();
+      let mut payloadIndex: u64 = 0;
+
+      // A `void` payload has no storage, as in the type definition.
+      while (payloadIndex < variantDef.payload.length()) {
+        if (let Option::SOME(payloadType) = variantDef.payload.get(payloadIndex)) {
+          if (!Abi::isVoid(defStore, typeStore, *payloadType)) {
+            payloadTypes.push(*payloadType);
+          }
+        }
+
+        payloadIndex += 1;
+      }
+
+      body.pushStr(`    %is${ordinal} =w ceqw %tag, ${tagValue}\n`.toStr());
+      body.pushStr(`    jnz %is${ordinal}, @variant${ordinal}, @after${ordinal}\n`.toStr());
+      body.pushStr(`@variant${ordinal}\n`.toStr());
+      CodegenQbe::qbeDebugTextCall(emitter, body, variantName.toStr());
+
+      if (payloadTypes.length() > 0) {
+        CodegenQbe::qbeDebugTextCall(emitter, body, "(");
+
+        let mut fieldNumber: u64 = 0;
+
+        while (fieldNumber < payloadTypes.length()) {
+          if (let Option::SOME(payloadType) = payloadTypes.get(fieldNumber)) {
+            let helper: String = CodegenQbe::qbeRequestDebugHelper(queue, *payloadType);
+            let Option::SOME(offset) = CodegenQbe::enumPayloadOffset(emitter, defStore, typeStore, enumId, tagValue, fieldNumber, "DebugText") else {
+              return;
+            };
+
+            let address: String = CodegenQbe::qbeBodyOffset(body, &valueName, offset, &mut emitter.fresh);
+
+            if (fieldNumber > 0) {
+              CodegenQbe::qbeDebugTextCall(emitter, body, ", ");
+            }
+
+            body.pushStr(`    call $${helper.toStr()}(l ${address.toStr()})\n`.toStr());
+          }
+
+          fieldNumber += 1;
+        }
+
+        CodegenQbe::qbeDebugTextCall(emitter, body, ")");
+      }
+
+      body.pushStr("    ret\n");
+      body.pushStr(`@after${ordinal}\n`.toStr());
+    }
+
+    CodegenQbe::qbeDebugTextCall(emitter, body, "<invalid>");
+  }
+
+  /// The debug text runtime and one `ignis_debug_t<id>` helper per type a
+  /// `DebugText` instruction of a reachable function names, and per type those
+  /// reach, plus the `ignis_debug_text_t<id>` entry point the instruction
+  /// calls: it resets a per-thread buffer, runs the helper and returns the
+  /// buffer.
+  function qbeEmitDebugHelpers(
+    emitter: &mut CodegenQbe::Emitter,
+    defStore: &mut Analyzer::DefinitionStore,
+    typeStore: &mut Analyzer::TypeStore,
+    symbols: &mut Analyzer::SymbolTable,
+    program: &Lir::LirProgram,
+    reachable: &Vector<u32>,
+    foreignDefinitions: &Vector<u32>,
+  ): void {
+    let mut roots: Vector<u32> = Vector::new<u32>();
+    let mut functionIndex: u64 = 0;
+
+    while (functionIndex < program.functions.length()) {
+      let Option::SOME(function_) = program.functions.functionAt(functionIndex) else {
+        functionIndex += 1;
+        continue;
+      };
+
+      functionIndex += 1;
+
+      if (!CodegenC::hasRaw(reachable, function_.defId.raw()) || CodegenC::hasRaw(foreignDefinitions, function_.defId.raw())) {
+        continue;
+      }
+
+      let mut blockIndex: u64 = 0;
+
+      while (blockIndex < function_.blocks.length()) {
+        if (let Option::SOME(block) = function_.blocks.get(blockIndex)) {
+          let mut instructionIndex: u64 = 0;
+
+          while (instructionIndex < block.instructions.length()) {
+            if (let Option::SOME(instruction) = block.instructions.get(instructionIndex)) {
+              if (let Lir::Instr::DebugText(node) = instruction) {
+                if (!CodegenC::containsRaw(&mut roots, node.ty.raw())) {
+                  roots.push(node.ty.raw());
+                }
+              }
+            }
+
+            instructionIndex += 1;
+          }
+        }
+
+        blockIndex += 1;
+      }
+    }
+
+    if (roots.length() == 0) {
+      return;
+    }
+
+    let oom: String = CodegenQbe::qbeInternText(emitter, "panic: out of memory\n");
+    let empty: String = CodegenQbe::qbeInternText(emitter, "");
+    let dotZero: String = CodegenQbe::qbeInternText(emitter, ".0");
+    let fmtSigned: String = CodegenQbe::qbeInternText(emitter, "%lld");
+    let fmtUnsigned: String = CodegenQbe::qbeInternText(emitter, "%llu");
+    let fmtPointer: String = CodegenQbe::qbeInternText(emitter, "0x%llx");
+    let fmtGeneral: String = CodegenQbe::qbeInternText(emitter, "%.*g");
+    let escZero: String = CodegenQbe::qbeInternText(emitter, "\\0");
+    let escNewline: String = CodegenQbe::qbeInternText(emitter, "\\n");
+    let escReturn: String = CodegenQbe::qbeInternText(emitter, "\\r");
+    let escTab: String = CodegenQbe::qbeInternText(emitter, "\\t");
+    let singleQuote: String = CodegenQbe::qbeInternText(emitter, "'");
+    let doubleQuote: String = CodegenQbe::qbeInternText(emitter, "\"");
+
+    emitter.out.pushStr("\n# Debug text\n");
+    emitter.out.pushStr("thread data $ignis_debug_data = align 8 { l 0 }\n");
+    emitter.out.pushStr("thread data $ignis_debug_length = align 8 { l 0 }\n");
+    emitter.out.pushStr("thread data $ignis_debug_capacity = align 8 { l 0 }\n");
+    emitter.out.pushStr("\n");
+    emitter.out.pushStr("function $ignis_debug_put(l %text, l %count) {\n");
+    emitter.out.pushStr("@start\n");
+    emitter.out.pushStr("    %lengthSlot =l copy thread $ignis_debug_length\n");
+    emitter.out.pushStr("    %capacitySlot =l copy thread $ignis_debug_capacity\n");
+    emitter.out.pushStr("    %dataSlot =l copy thread $ignis_debug_data\n");
+    emitter.out.pushStr("    %length =l loadl %lengthSlot\n");
+    emitter.out.pushStr("    %capacity =l loadl %capacitySlot\n");
+    emitter.out.pushStr("    %need =l add %length, %count\n");
+    emitter.out.pushStr("    %need =l add %need, 1\n");
+    emitter.out.pushStr("    %fits =w culel %need, %capacity\n");
+    emitter.out.pushStr("    jnz %fits, @write, @grow\n");
+    emitter.out.pushStr("@grow\n");
+    emitter.out.pushStr("    jnz %capacity, @double, @initial\n");
+    emitter.out.pushStr("@initial\n");
+    emitter.out.pushStr("    %capacity =l copy 64\n");
+    emitter.out.pushStr("    jmp @double\n");
+    emitter.out.pushStr("@double\n");
+    emitter.out.pushStr("    %enough =w culel %need, %capacity\n");
+    emitter.out.pushStr("    jnz %enough, @allocate, @again\n");
+    emitter.out.pushStr("@again\n");
+    emitter.out.pushStr("    %capacity =l shl %capacity, 1\n");
+    emitter.out.pushStr("    jmp @double\n");
+    emitter.out.pushStr("@allocate\n");
+    emitter.out.pushStr("    %old =l loadl %dataSlot\n");
+    emitter.out.pushStr("    %grown =l call $realloc(l %old, l %capacity)\n");
+    emitter.out.pushStr("    jnz %grown, @store, @failed\n");
+    emitter.out.pushStr("@failed\n");
+    emitter.out.pushStr(`    call $dprintf(w 2, l ${oom.toStr()}, ...)\n`.toStr());
+    emitter.out.pushStr("    call $exit(w 101)\n");
+    emitter.out.pushStr("    hlt\n");
+    emitter.out.pushStr("@store\n");
+    emitter.out.pushStr("    storel %grown, %dataSlot\n");
+    emitter.out.pushStr("    storel %capacity, %capacitySlot\n");
+    emitter.out.pushStr("    jmp @write\n");
+    emitter.out.pushStr("@write\n");
+    emitter.out.pushStr("    %data =l loadl %dataSlot\n");
+    emitter.out.pushStr("    %destination =l add %data, %length\n");
+    emitter.out.pushStr("    call $memcpy(l %destination, l %text, l %count)\n");
+    emitter.out.pushStr("    %newLength =l add %length, %count\n");
+    emitter.out.pushStr("    storel %newLength, %lengthSlot\n");
+    emitter.out.pushStr("    %end =l add %data, %newLength\n");
+    emitter.out.pushStr("    storeb 0, %end\n");
+    emitter.out.pushStr("    ret\n");
+    emitter.out.pushStr("}\n");
+    emitter.out.pushStr("\n");
+    emitter.out.pushStr("function $ignis_debug_text(l %text) {\n");
+    emitter.out.pushStr("@start\n");
+    emitter.out.pushStr("    %count =l call $strlen(l %text)\n");
+    emitter.out.pushStr("    call $ignis_debug_put(l %text, l %count)\n");
+    emitter.out.pushStr("    ret\n");
+    emitter.out.pushStr("}\n");
+    emitter.out.pushStr("\n");
+    emitter.out.pushStr("function $ignis_debug_begin() {\n");
+    emitter.out.pushStr("@start\n");
+    emitter.out.pushStr("    %lengthSlot =l copy thread $ignis_debug_length\n");
+    emitter.out.pushStr("    storel 0, %lengthSlot\n");
+    emitter.out.pushStr(`    call $ignis_debug_put(l ${empty.toStr()}, l 0)\n`.toStr());
+    emitter.out.pushStr("    ret\n");
+    emitter.out.pushStr("}\n");
+    emitter.out.pushStr("\n");
+    emitter.out.pushStr("function $ignis_debug_signed(l %value) {\n");
+    emitter.out.pushStr("@start\n");
+    emitter.out.pushStr("    %buffer =l alloc8 32\n");
+    emitter.out.pushStr(`    call $snprintf(l %buffer, l 32, l ${fmtSigned.toStr()}, ..., l %value)\n`.toStr());
+    emitter.out.pushStr("    call $ignis_debug_text(l %buffer)\n");
+    emitter.out.pushStr("    ret\n");
+    emitter.out.pushStr("}\n");
+    emitter.out.pushStr("\n");
+    emitter.out.pushStr("function $ignis_debug_unsigned(l %value) {\n");
+    emitter.out.pushStr("@start\n");
+    emitter.out.pushStr("    %buffer =l alloc8 32\n");
+    emitter.out.pushStr(`    call $snprintf(l %buffer, l 32, l ${fmtUnsigned.toStr()}, ..., l %value)\n`.toStr());
+    emitter.out.pushStr("    call $ignis_debug_text(l %buffer)\n");
+    emitter.out.pushStr("    ret\n");
+    emitter.out.pushStr("}\n");
+    emitter.out.pushStr("\n");
+    emitter.out.pushStr("function $ignis_debug_pointer(l %value) {\n");
+    emitter.out.pushStr("@start\n");
+    emitter.out.pushStr("    %buffer =l alloc8 32\n");
+    emitter.out.pushStr(`    call $snprintf(l %buffer, l 32, l ${fmtPointer.toStr()}, ..., l %value)\n`.toStr());
+    emitter.out.pushStr("    call $ignis_debug_text(l %buffer)\n");
+    emitter.out.pushStr("    ret\n");
+    emitter.out.pushStr("}\n");
+    emitter.out.pushStr("\n");
+    emitter.out.pushStr("function $ignis_debug_float(d %value, w %single) {\n");
+    emitter.out.pushStr("@start\n");
+    emitter.out.pushStr("    %buffer =l alloc8 64\n");
+    emitter.out.pushStr("    jnz %single, @single, @double\n");
+    emitter.out.pushStr("@single\n");
+    emitter.out.pushStr("    %precision =w copy 6\n");
+    emitter.out.pushStr("    %limit =w copy 9\n");
+    emitter.out.pushStr("    jmp @try\n");
+    emitter.out.pushStr("@double\n");
+    emitter.out.pushStr("    %precision =w copy 15\n");
+    emitter.out.pushStr("    %limit =w copy 17\n");
+    emitter.out.pushStr("    jmp @try\n");
+    emitter.out.pushStr("@try\n");
+    emitter.out.pushStr(`    call $snprintf(l %buffer, l 64, l ${fmtGeneral.toStr()}, ..., w %precision, d %value)\n`.toStr());
+    emitter.out.pushStr("    %parsed =d call $strtod(l %buffer, l 0)\n");
+    emitter.out.pushStr("    jnz %single, @compareSingle, @compareDouble\n");
+    emitter.out.pushStr("@compareSingle\n");
+    emitter.out.pushStr("    %narrowParsed =s truncd %parsed\n");
+    emitter.out.pushStr("    %narrowValue =s truncd %value\n");
+    emitter.out.pushStr("    %sameSingle =w ceqs %narrowParsed, %narrowValue\n");
+    emitter.out.pushStr("    jnz %sameSingle, @format, @next\n");
+    emitter.out.pushStr("@compareDouble\n");
+    emitter.out.pushStr("    %sameDouble =w ceqd %parsed, %value\n");
+    emitter.out.pushStr("    jnz %sameDouble, @format, @next\n");
+    emitter.out.pushStr("@next\n");
+    emitter.out.pushStr("    %precision =w add %precision, 1\n");
+    emitter.out.pushStr("    %more =w cslew %precision, %limit\n");
+    emitter.out.pushStr("    jnz %more, @try, @format\n");
+    emitter.out.pushStr("@format\n");
+    emitter.out.pushStr("    %cursor =l copy %buffer\n");
+    emitter.out.pushStr("    jmp @scan\n");
+    emitter.out.pushStr("@scan\n");
+    emitter.out.pushStr("    %char =w loadub %cursor\n");
+    emitter.out.pushStr("    jnz %char, @inspect, @plain\n");
+    emitter.out.pushStr("@inspect\n");
+    emitter.out.pushStr("    %isMinus =w ceqw %char, 45\n");
+    emitter.out.pushStr("    %offset =w sub %char, 48\n");
+    emitter.out.pushStr("    %isDigit =w culew %offset, 9\n");
+    emitter.out.pushStr("    %accepted =w or %isMinus, %isDigit\n");
+    emitter.out.pushStr("    jnz %accepted, @advance, @emit\n");
+    emitter.out.pushStr("@advance\n");
+    emitter.out.pushStr("    %cursor =l add %cursor, 1\n");
+    emitter.out.pushStr("    jmp @scan\n");
+    emitter.out.pushStr("@plain\n");
+    emitter.out.pushStr("    call $ignis_debug_text(l %buffer)\n");
+    emitter.out.pushStr(`    call $ignis_debug_text(l ${dotZero.toStr()})\n`.toStr());
+    emitter.out.pushStr("    ret\n");
+    emitter.out.pushStr("@emit\n");
+    emitter.out.pushStr("    call $ignis_debug_text(l %buffer)\n");
+    emitter.out.pushStr("    ret\n");
+    emitter.out.pushStr("}\n");
+    emitter.out.pushStr("\n");
+    emitter.out.pushStr("function $ignis_debug_codepoint(w %code) {\n");
+    emitter.out.pushStr("@start\n");
+    emitter.out.pushStr("    %bytes =l alloc4 4\n");
+    emitter.out.pushStr("    %one =w cultw %code, 128\n");
+    emitter.out.pushStr("    jnz %one, @oneByte, @notOne\n");
+    emitter.out.pushStr("@oneByte\n");
+    emitter.out.pushStr("    storeb %code, %bytes\n");
+    emitter.out.pushStr("    call $ignis_debug_put(l %bytes, l 1)\n");
+    emitter.out.pushStr("    ret\n");
+    emitter.out.pushStr("@notOne\n");
+    emitter.out.pushStr("    %two =w cultw %code, 2048\n");
+    emitter.out.pushStr("    jnz %two, @twoBytes, @notTwo\n");
+    emitter.out.pushStr("@twoBytes\n");
+    emitter.out.pushStr("    %a0 =w shr %code, 6\n");
+    emitter.out.pushStr("    %a0 =w or %a0, 192\n");
+    emitter.out.pushStr("    storeb %a0, %bytes\n");
+    emitter.out.pushStr("    %a1 =w and %code, 63\n");
+    emitter.out.pushStr("    %a1 =w or %a1, 128\n");
+    emitter.out.pushStr("    %a1p =l add %bytes, 1\n");
+    emitter.out.pushStr("    storeb %a1, %a1p\n");
+    emitter.out.pushStr("    call $ignis_debug_put(l %bytes, l 2)\n");
+    emitter.out.pushStr("    ret\n");
+    emitter.out.pushStr("@notTwo\n");
+    emitter.out.pushStr("    %three =w cultw %code, 65536\n");
+    emitter.out.pushStr("    jnz %three, @threeBytes, @fourBytes\n");
+    emitter.out.pushStr("@threeBytes\n");
+    emitter.out.pushStr("    %b0 =w shr %code, 12\n");
+    emitter.out.pushStr("    %b0 =w or %b0, 224\n");
+    emitter.out.pushStr("    storeb %b0, %bytes\n");
+    emitter.out.pushStr("    %b1 =w shr %code, 6\n");
+    emitter.out.pushStr("    %b1 =w and %b1, 63\n");
+    emitter.out.pushStr("    %b1 =w or %b1, 128\n");
+    emitter.out.pushStr("    %b1p =l add %bytes, 1\n");
+    emitter.out.pushStr("    storeb %b1, %b1p\n");
+    emitter.out.pushStr("    %b2 =w and %code, 63\n");
+    emitter.out.pushStr("    %b2 =w or %b2, 128\n");
+    emitter.out.pushStr("    %b2p =l add %bytes, 2\n");
+    emitter.out.pushStr("    storeb %b2, %b2p\n");
+    emitter.out.pushStr("    call $ignis_debug_put(l %bytes, l 3)\n");
+    emitter.out.pushStr("    ret\n");
+    emitter.out.pushStr("@fourBytes\n");
+    emitter.out.pushStr("    %c0 =w shr %code, 18\n");
+    emitter.out.pushStr("    %c0 =w or %c0, 240\n");
+    emitter.out.pushStr("    storeb %c0, %bytes\n");
+    emitter.out.pushStr("    %c1 =w shr %code, 12\n");
+    emitter.out.pushStr("    %c1 =w and %c1, 63\n");
+    emitter.out.pushStr("    %c1 =w or %c1, 128\n");
+    emitter.out.pushStr("    %c1p =l add %bytes, 1\n");
+    emitter.out.pushStr("    storeb %c1, %c1p\n");
+    emitter.out.pushStr("    %c2 =w shr %code, 6\n");
+    emitter.out.pushStr("    %c2 =w and %c2, 63\n");
+    emitter.out.pushStr("    %c2 =w or %c2, 128\n");
+    emitter.out.pushStr("    %c2p =l add %bytes, 2\n");
+    emitter.out.pushStr("    storeb %c2, %c2p\n");
+    emitter.out.pushStr("    %c3 =w and %code, 63\n");
+    emitter.out.pushStr("    %c3 =w or %c3, 128\n");
+    emitter.out.pushStr("    %c3p =l add %bytes, 3\n");
+    emitter.out.pushStr("    storeb %c3, %c3p\n");
+    emitter.out.pushStr("    call $ignis_debug_put(l %bytes, l 4)\n");
+    emitter.out.pushStr("    ret\n");
+    emitter.out.pushStr("}\n");
+    emitter.out.pushStr("\n");
+    emitter.out.pushStr("function $ignis_debug_escape(w %code, w %quote) {\n");
+    emitter.out.pushStr("@start\n");
+    emitter.out.pushStr("    %isQuote =w ceqw %code, %quote\n");
+    emitter.out.pushStr("    %isSlash =w ceqw %code, 92\n");
+    emitter.out.pushStr("    %special =w or %isQuote, %isSlash\n");
+    emitter.out.pushStr("    jnz %special, @backslash, @checkZero\n");
+    emitter.out.pushStr("@backslash\n");
+    emitter.out.pushStr("    %pair =l alloc4 4\n");
+    emitter.out.pushStr("    storeb 92, %pair\n");
+    emitter.out.pushStr("    %second =l add %pair, 1\n");
+    emitter.out.pushStr("    storeb %code, %second\n");
+    emitter.out.pushStr("    call $ignis_debug_put(l %pair, l 2)\n");
+    emitter.out.pushStr("    ret\n");
+    emitter.out.pushStr("@checkZero\n");
+    emitter.out.pushStr("    %isZero =w ceqw %code, 0\n");
+    emitter.out.pushStr("    jnz %isZero, @zero, @checkNewline\n");
+    emitter.out.pushStr("@zero\n");
+    emitter.out.pushStr(`    call $ignis_debug_text(l ${escZero.toStr()})\n`.toStr());
+    emitter.out.pushStr("    ret\n");
+    emitter.out.pushStr("@checkNewline\n");
+    emitter.out.pushStr("    %isNewline =w ceqw %code, 10\n");
+    emitter.out.pushStr("    jnz %isNewline, @newline, @checkReturn\n");
+    emitter.out.pushStr("@newline\n");
+    emitter.out.pushStr(`    call $ignis_debug_text(l ${escNewline.toStr()})\n`.toStr());
+    emitter.out.pushStr("    ret\n");
+    emitter.out.pushStr("@checkReturn\n");
+    emitter.out.pushStr("    %isReturn =w ceqw %code, 13\n");
+    emitter.out.pushStr("    jnz %isReturn, @return, @checkTab\n");
+    emitter.out.pushStr("@return\n");
+    emitter.out.pushStr(`    call $ignis_debug_text(l ${escReturn.toStr()})\n`.toStr());
+    emitter.out.pushStr("    ret\n");
+    emitter.out.pushStr("@checkTab\n");
+    emitter.out.pushStr("    %isTab =w ceqw %code, 9\n");
+    emitter.out.pushStr("    jnz %isTab, @tab, @other\n");
+    emitter.out.pushStr("@tab\n");
+    emitter.out.pushStr(`    call $ignis_debug_text(l ${escTab.toStr()})\n`.toStr());
+    emitter.out.pushStr("    ret\n");
+    emitter.out.pushStr("@other\n");
+    emitter.out.pushStr("    call $ignis_debug_codepoint(w %code)\n");
+    emitter.out.pushStr("    ret\n");
+    emitter.out.pushStr("}\n");
+    emitter.out.pushStr("\n");
+    emitter.out.pushStr("function $ignis_debug_char(w %code) {\n");
+    emitter.out.pushStr("@start\n");
+    emitter.out.pushStr(`    call $ignis_debug_text(l ${singleQuote.toStr()})\n`.toStr());
+    emitter.out.pushStr("    call $ignis_debug_escape(w %code, w 39)\n");
+    emitter.out.pushStr(`    call $ignis_debug_text(l ${singleQuote.toStr()})\n`.toStr());
+    emitter.out.pushStr("    ret\n");
+    emitter.out.pushStr("}\n");
+    emitter.out.pushStr("\n");
+    emitter.out.pushStr("function $ignis_debug_quoted(l %text, l %length) {\n");
+    emitter.out.pushStr("@start\n");
+    emitter.out.pushStr(`    call $ignis_debug_text(l ${doubleQuote.toStr()})\n`.toStr());
+    emitter.out.pushStr("    %index =l copy 0\n");
+    emitter.out.pushStr("    jmp @loop\n");
+    emitter.out.pushStr("@loop\n");
+    emitter.out.pushStr("    %more =w cultl %index, %length\n");
+    emitter.out.pushStr("    jnz %more, @body, @done\n");
+    emitter.out.pushStr("@body\n");
+    emitter.out.pushStr("    %address =l add %text, %index\n");
+    emitter.out.pushStr("    %byte =w loadub %address\n");
+    emitter.out.pushStr("    %ascii =w cultw %byte, 128\n");
+    emitter.out.pushStr("    jnz %ascii, @plain, @raw\n");
+    emitter.out.pushStr("@plain\n");
+    emitter.out.pushStr("    call $ignis_debug_escape(w %byte, w 34)\n");
+    emitter.out.pushStr("    jmp @next\n");
+    emitter.out.pushStr("@raw\n");
+    emitter.out.pushStr("    call $ignis_debug_put(l %address, l 1)\n");
+    emitter.out.pushStr("    jmp @next\n");
+    emitter.out.pushStr("@next\n");
+    emitter.out.pushStr("    %index =l add %index, 1\n");
+    emitter.out.pushStr("    jmp @loop\n");
+    emitter.out.pushStr("@done\n");
+    emitter.out.pushStr(`    call $ignis_debug_text(l ${doubleQuote.toStr()})\n`.toStr());
+    emitter.out.pushStr("    ret\n");
+    emitter.out.pushStr("}\n");
+    emitter.out.pushStr("\n");
+
+    let mut queue: Vector<u32> = Vector::new<u32>();
+    let mut rootIndex: u64 = 0;
+
+    while (rootIndex < roots.length()) {
+      if (let Option::SOME(raw) = roots.get(rootIndex)) {
+        queue.push(*raw);
+      }
+
+      rootIndex += 1;
+    }
+
+    let mut queueIndex: u64 = 0;
+
+    // Writing a body queues the helpers of its parts, so the queue grows as it
+    // is walked.
+    while (queueIndex < queue.length()) {
+      let Option::SOME(raw) = queue.get(queueIndex) else {
+        queueIndex += 1;
+        continue;
+      };
+
+      queueIndex += 1;
+
+      let typeId: Analyzer::TypeId = Id::fromRaw<Analyzer::TypeTag>(*raw);
+      let statements: String = CodegenQbe::qbeDebugHelperBody(emitter, defStore, typeStore, symbols, &mut queue, typeId);
+
+      if (emitter.error.isSome()) {
+        return;
+      }
+
+      emitter.out.pushStr(`function $ignis_debug_t${typeId.raw()}(l %value) {\n@start\n${statements.toStr()}    ret\n}\n\n`.toStr());
+    }
+
+    let mut entryIndex: u64 = 0;
+
+    while (entryIndex < roots.length()) {
+      if (let Option::SOME(raw) = roots.get(entryIndex)) {
+        emitter.out.pushStr(`function l $ignis_debug_text_t${*raw}(l %value) {\n@start\n    call $ignis_debug_begin()\n    call $ignis_debug_t${*raw}(l %value)\n    %slot =l copy thread $ignis_debug_data\n    %data =l loadl %slot\n    ret %data\n}\n\n`.toStr());
+      }
+
+      entryIndex += 1;
+    }
+  }
+
   /// The `B4004` diagnostic for `output.error`. It points at the body of the
   /// function that holds the unsupported instruction and its label says so,
   /// since LIR instructions carry no span of their own.
@@ -7304,19 +8337,32 @@ export namespace CodegenQbe {
   /// and `error` carries the exact instruction name, so the driver reports a
   /// build failure instead of emitting wrong code.
   ///
-  /// `foreignDefinitions` holds the raw ids of the functions and statics
+  /// `hooks.foreignDefinitions` holds the raw ids of the functions and statics
   /// another unit defines (the std archive's, in a unit linked against
   /// `libignis_std.a`): they get no body and no data here, and their uses
-  /// stay `$symbol` references the linker resolves.
+  /// stay `$symbol` references the linker resolves. The sources and roots in
+  /// `hooks` name the locations panics report, as the C emitter does.
   function emitProgram(
     defStore: &mut Analyzer::DefinitionStore,
     typeStore: &mut Analyzer::TypeStore,
     symbols: &mut Analyzer::SymbolTable,
     program: &Lir::LirProgram,
     externalSymbols: &Vector<u32>,
-    foreignDefinitions: &Vector<u32>,
+    hooks: &mut CodegenC::RuntimeHooks,
   ): CodegenQbe::EmitOutput {
     let mut emitter: CodegenQbe::Emitter = CodegenQbe::Emitter::init();
+    let mut foreignList: Vector<u32> = Vector::new<u32>();
+    let mut foreignIndex: u64 = 0;
+
+    while (foreignIndex < hooks.foreignDefinitions.length()) {
+      if (let Option::SOME(raw) = hooks.foreignDefinitions.get(foreignIndex)) {
+        foreignList.push(*raw);
+      }
+
+      foreignIndex += 1;
+    }
+
+    let foreignDefinitions: &Vector<u32> = &foreignList;
 
     // The closure environments are collected before emission: a `MakeClosure`
     // writes the layout its thunk reads back.
@@ -7387,6 +8433,7 @@ export namespace CodegenQbe {
     CodegenQbe::qbeEmitMarkHelpers(&mut emitter, defStore, typeStore, &markTypes);
     CodegenQbe::qbeEmitDropGuardHelpers(&mut emitter, defStore, typeStore, &guardTypes);
     CodegenQbe::qbeEmitRawAdapters(&mut emitter, defStore, typeStore, symbols, program);
+    CodegenQbe::qbeEmitDebugHelpers(&mut emitter, defStore, typeStore, symbols, program, &reachable, foreignDefinitions);
 
     if (emitter.error.isSome()) {
       return CodegenQbe::EmitOutput {
@@ -7406,7 +8453,7 @@ export namespace CodegenQbe {
         continue;
       };
 
-      if (CodegenC::hasRaw(&reachable, function_.defId.raw()) && !CodegenC::hasRaw(foreignDefinitions, function_.defId.raw()) && CodegenQbe::qbeEmitFunction(&mut emitter, defStore, typeStore, symbols, function_, externalSymbols, &closureTables)) {
+      if (CodegenC::hasRaw(&reachable, function_.defId.raw()) && !CodegenC::hasRaw(foreignDefinitions, function_.defId.raw()) && CodegenQbe::qbeEmitFunction(&mut emitter, defStore, typeStore, symbols, function_, externalSymbols, &closureTables, hooks)) {
         functions += 1;
       }
 

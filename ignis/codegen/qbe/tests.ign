@@ -15,6 +15,7 @@ import Capture from "@compiler::analyzer::capture";
 import Lowering from "@compiler::analyzer::lowering";
 import Mono from "@compiler::analyzer::mono";
 import LirLowering from "@compiler::lir::lowering";
+import CodegenC from "../mod";
 import CodegenQbe from "./mod";
 
 function qbeCountErrors(bag: &DiagnosticBag): u64 {
@@ -131,14 +132,15 @@ function qbeEmitWithHarnessRoot(source: str, rootName: str): QbeEmission {
     }
     functionIndex += 1;
   }
-  let noForeignDefinitions: Vector<u32> = Vector::new<u32>();
+  let mut hooks: CodegenC::RuntimeHooks = CodegenC::RuntimeHooks::hosted();
+  hooks.sources.push(file);
   let emitted: CodegenQbe::EmitOutput = CodegenQbe::emitProgram(
     &mut defStore,
     &mut typeStore,
     &mut symbols,
     &lowered.program,
     &externalSymbols,
-    &noForeignDefinitions,
+    &mut hooks,
   );
 
   return QbeEmission {
@@ -314,13 +316,13 @@ function qbeEmitsVariadicExternCalls(): void {
 
 @test
 function qbeStopsAfterDivergingInitializers(): void {
-  qbeRunExpectedLinked("function main(): i32 { let value: u64 = @panic(\"init\"); return value as i32; }", 101, "", "", "panic: init\n");
-  qbeRunExpectedLinked("function stop(): never { @panic(\"stop\"); } function main(): i32 { let value: i32 = stop(); return value; }", 101, "", "", "panic: stop\n");
+  qbeRunExpectedLinked("function main(): i32 { let value: u64 = @panic(\"init\"); return value as i32; }", 101, "", "", "panic at qbe_tests.ign:1:41: init\n");
+  qbeRunExpectedLinked("function stop(): never { @panic(\"stop\"); } function main(): i32 { let value: i32 = stop(); return value; }", 101, "", "", "panic at qbe_tests.ign:1:26: stop\n");
 }
 
 @test
 function qbeEmitsPanicExitAndStderr(): void {
-  qbeRunExpectedLinked("function main(): i32 { @panic(\"bail\"); }", 101, "", "", "panic: bail\n");
+  qbeRunExpectedLinked("function main(): i32 { @panic(\"bail\"); }", 101, "", "", "panic at qbe_tests.ign:1:24: bail\n");
 }
 
 @test
@@ -960,4 +962,54 @@ function qbeFailsClosedOnOveralignedGlobals(): void {
 @test
 function qbeScalesPointerArithmeticByPointeeSize(): void {
   qbeRunExpected("function main(): i32 { let mut values: u64[4] = [10, 20, 30, 40]; let base: *mut u64 = (&mut values[0]) as *mut u64; let narrow: i32 = 1; let last: *mut u64 = base + 3; if (@read<u64>(base + 2) != 30 || @read<u64>(last - narrow) != 30 || last - base != 3) { return 1; } return 0; }", 0);
+}
+
+/// A `@panic` message that is a `str` value is printed after the location, as
+/// the C backend prints it.
+@test
+function qbePanicsWithAComputedStrMessage(): void {
+  qbeRunExpectedLinked("function main(): i32 { let message: str = \"computed\"; @panic(message); }", 101, "", "", "panic at qbe_tests.ign:1:55: computed\n");
+}
+
+/// A `@trackCaller` function takes the location of its call site as a hidden
+/// last parameter and a `@panic` inside it reports that location; a tracked
+/// function calling another tracked one forwards its own caller.
+@test
+function qbeTrackedFunctionsReportTheirCaller(): void {
+  let direct: str = "@trackCaller function demand(flag: boolean): i32 { if (!flag) { @panic(\"demand failed\"); } return 1; } function main(): i32 { return demand(false); }";
+  let emission: QbeEmission = qbeEmit(direct);
+  Test::assert(emission.error.isNone());
+  Test::assert(qbeContains(&emission.source, "(w %t0, l %caller)"));
+  qbeRunExpectedLinked(direct, 101, "", "", "panic at qbe_tests.ign:1:134: demand failed\n");
+
+  let chained: str = "@trackCaller function inner(flag: boolean): i32 { if (!flag) { @panic(\"inner failed\"); } return 1; } @trackCaller function outer(flag: boolean): i32 { return inner(flag); } function main(): i32 { return outer(false); }";
+  qbeRunExpectedLinked(chained, 101, "", "", "panic at qbe_tests.ign:1:204: inner failed\n");
+}
+
+/// A tracked function reached through a function value is called with no
+/// caller, so its panic names its own `@panic`.
+@test
+function qbeTrackedFunctionBehindAFunctionValueGetsAnUntrackedWrapper(): void {
+  let source: str = "@trackCaller function demand(flag: boolean): i32 { if (!flag) { @panic(\"demand failed\"); } return 1; } function apply(f: fn(boolean) -> i32, flag: boolean): i32 { return f(flag); } function main(): i32 { return apply(demand, false); }";
+  let emission: QbeEmission = qbeEmit(source);
+  Test::assert(emission.error.isNone());
+  Test::assert(qbeContains(&emission.source, "_untracked("));
+  qbeRunExpectedLinked(source, 101, "", "", "panic at qbe_tests.ign:1:65: demand failed\n");
+}
+
+/// Compiler-generated calls to a tracked function pass a null caller.
+@test
+function qbeGeneratedCallsToTrackedFunctionsPassNoCaller(): void {
+  let source: str = "@implements(Drop) record Guard { public id: i32; @trackCaller public drop(&mut self): void { @panic(\"dropped\"); } } function main(): i32 { let guard: Guard = Guard { id: 1 }; return 0; }";
+  let emission: QbeEmission = qbeEmit(source);
+  Test::assert(emission.error.isNone());
+  Test::assert(qbeContains(&emission.source, ", l 0)"));
+  qbeRunExpectedLinked(source, 101, "", "", "panic at qbe_tests.ign:1:94: dropped\n");
+}
+
+/// The step the lowering writes is an integer literal typed like its place, so
+/// on a float place it has to convert to the float it stands for.
+@test
+function qbeStepsFloatPlacesByOne(): void {
+  qbeRunExpected("function main(): i32 { let mut single: f32 = 1.5; let oldSingle: f32 = single++; let newSingle: f32 = ++single; let mut double: f64 = 0.25; let oldDouble: f64 = double--; let newDouble: f64 = --double; if (oldSingle != 1.5 || newSingle != 3.5 || single != 3.5) { return 1; } if (oldDouble != 0.25 || newDouble != -1.75 || double != -1.75) { return 2; } return 0; }", 0);
 }

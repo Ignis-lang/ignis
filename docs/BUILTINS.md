@@ -564,7 +564,8 @@ The argument must be a reference to exactly `T` (`A0045` otherwise), and the bui
 `std::string` (`A0116` otherwise). Hosted builds only: a freestanding build reports the
 instruction as unsupported. The call lowers to `String::create` over the text, which the C
 backend writes into a per-thread buffer through one helper per type
-(`ignis/codegen/mod.ign`, `Lir::Instr::DebugText`); the QBE backend rejects it.
+(`ignis/codegen/mod.ign`, `Lir::Instr::DebugText`). The QBE backend writes the same text through the
+same per-type helpers, emitted as IL with a per-thread buffer (`ignis/codegen/qbe/mod.ign`).
 
 ---
 
@@ -604,16 +605,14 @@ where a `@panic` reports the location of the call to that function.
 Emits `fprintf(stderr, "panic at %s: %s\n", location, message); exit(101);` in the C backend.
 A freestanding build (`std = false`) calls the program's `@panicHandler`
 function with the message, file and line instead (see `docs/PROJECT.md`), and ignores
-`@trackCaller`. The QBE backend prints `panic: <message>` for a literal message with no location,
-and rejects a computed one.
+`@trackCaller`. The QBE backend prints the same line over `dprintf(2, ...)`, takes the same hidden
+caller parameter and accepts a computed `str` or `String` message.
 
 Known limits of the debug text and the location:
 
 - `@debugString` prints floats with `%g` digits that read back the same value, so `NaN` and infinities
   appear as `nan`, `inf` and `-inf`, and large or tiny values in exponent form (`1e+20`), with no
   `.0` added.
-- The QBE backend has no `@debugString`, no computed `@panic` message, no `@trackCaller` and no
-  location in its panic line.
 - `@trackCaller` is refused on `@test`, `@externName` and runtime-handler functions, which are
   reached by their declared signature.
 
