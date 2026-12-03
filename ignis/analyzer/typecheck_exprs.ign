@@ -2872,13 +2872,22 @@ export namespace Analyzer {
       // `@extension(T)` function does.
       let mut extensionOwnerOpt: Option<Analyzer::Typecheck::RequiredMethodOwner> = Option::NONE;
 
+      // A fixed array `T[N]` is handed to the method as the slice `T[]` over
+      // it, so it finds the blocks over `T[]` and nothing else.
+      let mut blockReceiverType: Analyzer::TypeId = receiverType;
+
+      if (let Option::SOME(arrayElement) = Analyzer::Typecheck::fixedArrayElementType(defStore, typeStore, receiverType)) {
+        let mut typeStoreRef: &mut Analyzer::TypeStore = typeStore;
+        blockReceiverType = typeStoreRef.slice(arrayElement);
+      }
+
       if (extensionFunctionOpt.isNone()) {
         extensionOwnerOpt = Analyzer::Typecheck::extensionMethodOwner(
           defStore,
           typeStore,
           symbols,
           state.currentFunction,
-          receiverType,
+          blockReceiverType,
           ma.member.toStr(),
         );
       }
@@ -2904,7 +2913,13 @@ export namespace Analyzer {
 
       if (!throughExtensionBlock && Analyzer::Typecheck::sliceElementType(defStore, typeStore, receiverType).isSome()) {
         let sliceName: String = typeStore.nameOfResolved(receiverType, &*defStore, &*symbols);
-        Analyzer::Typecheck::emitFieldNotFound(state, ma.span, ma.member.toStr(), sliceName.toStr(), "a slice has only the methods length() and asPtr()");
+        Analyzer::Typecheck::emitFieldNotFound(state, ma.span, ma.member.toStr(), sliceName.toStr(), "a slice has the methods length() and asPtr() and those of an extension block over a slice type");
+        return Option::NONE;
+      }
+
+      if (!throughExtensionBlock && blockReceiverType.raw() != receiverType.raw()) {
+        let arrayName: String = typeStore.nameOfResolved(receiverType, &*defStore, &*symbols);
+        Analyzer::Typecheck::emitFieldNotFound(state, ma.span, ma.member.toStr(), arrayName.toStr(), "a fixed array has the methods of an extension block over a slice type");
         return Option::NONE;
       }
 
@@ -3040,6 +3055,11 @@ export namespace Analyzer {
       }
 
       if (info.selfMutable) {
+        if (throughExtensionBlock && blockReceiverType.raw() != receiverType.raw()) {
+          Analyzer::Typecheck::emitMutatingMethodOnImmutable(state, module, ma, "a fixed array is handed to the method as a read-only slice over it");
+          return Option::NONE;
+        }
+
         Analyzer::Typecheck::markMutationTarget(state, resolvedBodies, module, ma.object);
 
         // A reference receiver carries its mutability in the reference type,
@@ -4906,6 +4926,25 @@ export namespace Analyzer {
       }
 
       if (let Option::SOME(Analyzer::Type::Slice(element)) = typeStore.get(resolved.typeId)) {
+        return Option::SOME(element);
+      }
+
+      return Option::NONE;
+    }
+
+    /// The element type of `typeId` when it is a fixed array, behind aliases.
+    function fixedArrayElementType(
+      defStore: &mut Analyzer::DefinitionStore,
+      typeStore: &mut Analyzer::TypeStore,
+      typeId: Analyzer::TypeId,
+    ): Option<Analyzer::TypeId> {
+      let resolved: Analyzer::Typecheck::AliasResolutionResult = Analyzer::Typecheck::resolveAliasChainChecked(defStore, typeStore, typeId);
+
+      if (resolved.cycleAlias.isSome()) {
+        return Option::NONE;
+      }
+
+      if (let Option::SOME(Analyzer::Type::FixedArray(element, _)) = typeStore.get(resolved.typeId)) {
         return Option::SOME(element);
       }
 

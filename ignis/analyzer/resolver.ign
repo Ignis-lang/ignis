@@ -2920,8 +2920,8 @@ export namespace Analyzer {
           selfTypeId = target;
         } else if (targetResolved) {
           let targetName: String = typeStore.nameOfResolved(target, &*defStore, &*symbols);
-          let message: String = `cannot extend '${targetName.toStr()}': an extension block extends a primitive, 'str', a record or an enum`;
-          let label: String = String::create("a generic type is extended over the block's own type parameters, in order, 'extension<T> Option<T>', or as one concrete instance, 'extension Option<i64>'");
+          let message: String = `cannot extend '${targetName.toStr()}': an extension block extends a primitive, 'str', a record, an enum or a slice`;
+          let label: String = String::create("a generic type is extended over the block's own type parameters, in order, 'extension<T> Option<T>', or as one concrete instance, 'extension Option<i64>'; a slice as 'extension<T> T[]' or as one concrete slice type, 'extension char[]'");
           emitTypeDiagnosticLabeled(state, r.span, DiagnosticCode::INVALID_EXTENSION_TARGET, message.toStr(), label.toStr());
         }
       }
@@ -2949,6 +2949,9 @@ export namespace Analyzer {
           Analyzer::Type::Instance(instance) -> {
             headDef = Option::SOME(instance.definition);
           },
+          // A slice has no declaration and no name a path writes: neither
+          // `headDef` nor `primitiveName`, so only a method call reaches it.
+          Analyzer::Type::Slice(_) -> {},
           Analyzer::Type::BOOLEAN -> {
             primitiveName = Option::SOME(String::create("boolean"));
           },
@@ -2968,9 +2971,10 @@ export namespace Analyzer {
     }
 
     /// Whether an extension block can carry methods for `target`: a primitive,
-    /// `str`, a non-generic record or enum, or an instance whose arguments name
-    /// no type parameter when the block declares no type parameters, and an
-    /// instance over exactly the block's own parameters, in order, when it does.
+    /// `str`, a non-generic record or enum, or an instance or slice whose
+    /// arguments name no type parameter when the block declares no type
+    /// parameters, and, when it does, an instance over exactly the block's own
+    /// parameters, in order, or a slice of its one parameter, `extension<T> T[]`.
     function validExtensionTarget(
       typeStore: &Analyzer::TypeStore,
       scope: &Analyzer::Resolver::TypeParamScope,
@@ -2981,6 +2985,14 @@ export namespace Analyzer {
       };
 
       if (scope.typeIds.length() > 0) {
+        if (let Analyzer::Type::Slice(element) = node) {
+          let Option::SOME(only) = scope.typeIds.get(0) else {
+            return false;
+          };
+
+          return scope.typeIds.length() == 1 && only.raw() == element.raw();
+        }
+
         let Analyzer::Type::Instance(instance) = node else {
           return false;
         };
@@ -3015,7 +3027,7 @@ export namespace Analyzer {
         Analyzer::Type::F32 | Analyzer::Type::F64 | Analyzer::Type::BOOLEAN | Analyzer::Type::CHAR -> true,
         Analyzer::Type::STR | Analyzer::Type::ATOM -> true,
         Analyzer::Type::Record(_) | Analyzer::Type::Enum(_) -> true,
-        Analyzer::Type::Instance(_) -> !typeStore.containsTypeParam(target),
+        Analyzer::Type::Instance(_) | Analyzer::Type::Slice(_) -> !typeStore.containsTypeParam(target),
         _ -> false,
       };
     }

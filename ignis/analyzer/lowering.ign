@@ -2885,21 +2885,71 @@ export namespace Lowering {
 
     let base: Hir::HirId = Lowering::lowerExpr(defStore, typeStore, symbols, module, output, locals, hir, memberAccess.object);
 
-    let mut receiver: Hir::HirId = base;
+    let mut receiverValue: Hir::HirId = base;
+    let mut receiverValueType: Analyzer::TypeId = baseType;
+    let mut receiverIsReference: boolean = referentOpt.isSome();
 
-    if (referentOpt.isNone() && !methodInfo.selfByValue) {
+    // A fixed array `T[N]` reaches a method of a block over `T[]` as the
+    // slice over it: its data and its static length.
+    if (let Option::SOME(arrayElement) = Analyzer::Typecheck::fixedArrayElementType(defStore, typeStore, receiverType)) {
+      let mut arrayValue: Hir::HirId = base;
+
+      if (receiverIsReference) {
+        let mut arrayDerefRef: &mut Hir::HirStore = hir;
+        arrayValue = arrayDerefRef.alloc(Hir::HirNode {
+          kind: Hir::HirKind::Dereference(base),
+          span: memberAccess.span,
+          typeId: receiverType,
+        });
+      }
+
+      let mut arrayLength: u64 = 0;
+      let resolvedArray: Analyzer::Typecheck::AliasResolutionResult = Analyzer::Typecheck::resolveAliasChainChecked(defStore, typeStore, receiverType);
+
+      if (let Option::SOME(Analyzer::Type::FixedArray(_, length)) = typeStore.get(resolvedArray.typeId)) {
+        arrayLength = length;
+      }
+
+      let mut sliceTypeStoreRef: &mut Analyzer::TypeStore = typeStore;
+      let sliceType: Analyzer::TypeId = sliceTypeStoreRef.slice(arrayElement);
+      let lengthType: Analyzer::TypeId = Lowering::unsignedInt64Type(typeStore);
+
+      let mut lengthHirRef: &mut Hir::HirStore = hir;
+      let lengthNode: Hir::HirId = lengthHirRef.alloc(Hir::HirNode {
+        kind: Hir::HirKind::Literal(Hir::LiteralValue::UnsignedInt64(arrayLength)),
+        span: memberAccess.span,
+        typeId: lengthType,
+      });
+
+      let mut sliceHirRef: &mut Hir::HirStore = hir;
+      receiverValue = sliceHirRef.alloc(Hir::HirNode {
+        kind: Hir::HirKind::MakeSlice(Hir::HirMakeSlice {
+          data: arrayValue,
+          len: lengthNode,
+          elementType: arrayElement,
+        }),
+        span: memberAccess.span,
+        typeId: sliceType,
+      });
+      receiverValueType = sliceType;
+      receiverIsReference = false;
+    }
+
+    let mut receiver: Hir::HirId = receiverValue;
+
+    if (!receiverIsReference && !methodInfo.selfByValue) {
       let mut referenceTypeStoreRef: &mut Analyzer::TypeStore = typeStore;
-      let mut receiverRefType: Analyzer::TypeId = referenceTypeStoreRef.reference(baseType);
+      let mut receiverRefType: Analyzer::TypeId = referenceTypeStoreRef.reference(receiverValueType);
 
       if (methodInfo.selfMutable) {
         let mut mutableTypeStoreRef: &mut Analyzer::TypeStore = typeStore;
-        receiverRefType = mutableTypeStoreRef.mutableReference(baseType);
+        receiverRefType = mutableTypeStoreRef.mutableReference(receiverValueType);
       }
 
       let mut referenceHirRef: &mut Hir::HirStore = hir;
       receiver = referenceHirRef.alloc(Hir::HirNode {
         kind: Hir::HirKind::Reference(Hir::HirReference {
-          expression: base,
+          expression: receiverValue,
           mutable: methodInfo.selfMutable,
         }),
         span: memberAccess.span,

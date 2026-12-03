@@ -2739,7 +2739,17 @@ export namespace Analyzer {
       if (isExtension) {
         Analyzer::Binder::validateAttributes(state, &rec.metadata, "extension");
 
-        if (Analyzer::Binder::implementedTraitNames(&rec.metadata).length() == 0) {
+        // A slice has no declaration to carry methods, so a block over one may
+        // declare its methods without a trait.
+        let mut extendsSlice: boolean = false;
+
+        if (let Option::SOME(targetNode) = ast.extensionTarget(itemId)) {
+          if (let Option::SOME(Ast::Type::Node::Slice(_)) = ast.types.get(targetNode)) {
+            extendsSlice = true;
+          }
+        }
+
+        if (!extendsSlice && Analyzer::Binder::implementedTraitNames(&rec.metadata).length() == 0) {
           let mut diag: Diagnostic = Diagnostic::new(
             Severity::ERROR,
             DiagnosticCode::EXTENSION_WITHOUT_TRAIT,

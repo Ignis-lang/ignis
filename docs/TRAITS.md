@@ -457,11 +457,67 @@ Rules:
 
 | Code | Condition |
 |------|-----------|
-| A0285 | The block names no trait in `@implements` |
-| A0286 | The block is declared outside the module of the trait and of the type; a primitive is extended only in the trait's module |
+| A0285 | The block names no trait in `@implements`; a block over a slice may name none |
+| A0286 | The block is declared outside the module of the trait and of the type; a primitive or a slice is extended only in the trait's module |
 | A0287 | The type implements the trait twice: two blocks over the same type, a generic block and a block over one of its instances, or a block and the type's own `@implements`. Both spans are named |
 | A0288 | The block names a lang trait (`Drop`, `Clone`, `Copy`, `Send`, `Sync`) or the canonical `Eq` or `Hash`, which the compiler answers from the type itself |
-| A0289 | The target is not a primitive, `str`, a record, an enum or a concrete instance, or a generic block's instance is not over the block's own parameters |
+| A0289 | The target is not a primitive, `str`, a record, an enum, a slice or a concrete instance, or a generic block's instance is not over the block's own parameters |
+
+### Extension Blocks Over Slices
+
+A slice has no declaration to carry methods, so an extension block gives it some: over every
+element type, `extension<T> T[]`, or over one, `extension char[]`. A generic block takes its one
+type parameter as the element, so `T` stands for it in the signatures and `Self` is `T[]`. A bound
+on `T` limits the element types the methods apply to, as for any generic block.
+
+```ignis
+extension<T: Eq> T[] {
+  indexOf(&self, value: T): Option<u64> {
+    let items: T[] = *self;
+    let mut index: u64 = 0;
+
+    while (index < items.length()) {
+      if (@eq<T>(&items[index], &value)) {
+        return Option::SOME(index);
+      }
+
+      index += 1;
+    }
+
+    return Option::NONE;
+  }
+}
+
+const COLORS: char[6] = ['r', 'o', 'y', 'g', 'b', 'v'];
+
+function main(): i32 {
+  let found: Option<u64> = COLORS.indexOf('g');
+  return 0;
+}
+```
+
+- Unlike a block over any other type, a block over a slice may declare methods without
+  `@implements`. With `@implements(Trait)` it follows the rules above: the methods are checked
+  against the trait, and the slice satisfies the bound.
+- `value.method(args)` on a slice finds the block's methods. On a fixed array `T[N]` it finds the
+  same methods: the array is handed to the method as the slice `T[]` over it, its data and its
+  static length. That slice is read-only, so a method taking `&mut self` is an error on a fixed
+  array. A fixed array reached through a reference or a field works the same way.
+- The built-in `length()` and `asPtr()` of a slice win over a block's method of the same name.
+  A fixed array has no `length()`, so a block over `T[]` may declare one.
+- A generic block is monomorphized per element type: one program can call `indexOf` on a
+  `char[6]`, an `i32[4]`, a `str[3]`, and the slice of a `Vector<Point>`.
+- Blocks over slices coexist unless they implement the same trait: a generic block and a block
+  over one slice type, `extension<T> T[]` and `extension char[]`, overlap for it (A0287). Method
+  names do not clash across blocks implementing different traits or none; the first block that
+  declares the name answers.
+- A slice has no declaring module and no name a path can write, like a primitive for A0286: a
+  block over one that implements a trait is declared in the trait's module. A block without a
+  trait is not bound to a module, so the standard library declares its slice methods where it
+  likes. There is no `Type::method` path to a slice method, only the call on a value.
+- The target is `extension<T> T[]` (the block's only parameter is the element) or a slice type
+  naming no type parameter; `extension<T> Vector<T>[]` and a block with two parameters are an
+  error (A0289).
 
 Per-function `@extension(type)` (below) is unchanged.
 

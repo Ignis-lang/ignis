@@ -44,6 +44,44 @@ A trait has to be in scope, declared, in an enclosing namespace or imported, lik
 the lang traits and `Eq` and `Hash` are accepted without a declaration. Naming something that is
 not a trait in scope, in `@implements` or in a bound, is a compile-time error.
 
+## Extension blocks over slices
+
+A slice has no declaration of its own, so an `extension` block gives it methods: over every element
+type, `extension<T> T[]`, or over one, `extension char[]`. `T` is the element, and a bound on it
+limits which element types get the methods. Unlike a block over a record, a block over a slice
+needs no `@implements`.
+
+```ignis
+extension<T: Eq> T[] {
+    indexOf(&self, value: T): Option<u64> {
+        let items: T[] = *self;
+        let mut index: u64 = 0;
+
+        while (index < items.length()) {
+            if (@eq<T>(&items[index], &value)) {
+                return Option::SOME(index);
+            }
+
+            index += 1;
+        }
+
+        return Option::NONE;
+    }
+}
+
+const COLORS: char[6] = ['r', 'o', 'y', 'g', 'b', 'v'];
+
+function main(): i32 {
+    let found: Option<u64> = COLORS.indexOf('g');
+    return 0;
+}
+```
+
+A fixed array such as `COLORS` calls the same methods as the slice `char[]` it converts to, and
+that slice is read-only, so a method taking `&mut self` is rejected on one. A slice's own
+`length()` and `asPtr()` win over a block's method of the same name. A block that implements a
+trait is declared in the module of the trait, since a slice has no module of its own.
+
 ## Lang traits
 
 Five traits are known to the compiler and change how values behave rather than only what methods

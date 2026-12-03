@@ -1,0 +1,48 @@
+// e2e: std
+// A block over one concrete slice type, `char[]`, implements a trait for
+// that slice only, and a generic block over `T[]` implements another one for
+// every element type. A fixed array calls both through its slice view.
+import Io from "std::io";
+
+trait Describe {
+  describe(&self): u64;
+}
+
+trait Letters {
+  letters(&self): u64;
+}
+
+@implements(Describe)
+extension char[] {
+  describe(&self): u64 {
+    let items: char[] = *self;
+    return items.length() * 10;
+  }
+}
+
+@implements(Letters)
+extension<T> T[] {
+  letters(&self): u64 {
+    let items: T[] = *self;
+    return items.length() + 100;
+  }
+}
+
+function total<T: Describe>(value: &T): u64 {
+  return value.describe();
+}
+
+function main(): i32 {
+  let word: char[3] = ['a', 'b', 'c'];
+  let view: char[] = word;
+
+  Io::println(`${word.describe()}`.toStr());
+  Io::println(`${view.describe()}`.toStr());
+  Io::println(`${total<char[]>(&view)}`.toStr());
+  Io::println(`${view.letters()}`.toStr());
+
+  let numbers: i32[2] = [1, 2];
+  Io::println(`${numbers.letters()}`.toStr());
+
+  return 0;
+}

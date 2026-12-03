@@ -404,9 +404,9 @@ export namespace Analyzer {
     }
 
     /// Every extension block whose target is `typeId`: the same primitive,
-    /// record, enum or instance, or, for a generic block, an instance of the
-    /// same declaration, whose arguments the block's parameters then stand
-    /// for. A block over one concrete instance, `extension Vector<u8>`, applies
+    /// record, enum, instance or slice, or, for a generic block, an instance of
+    /// the same declaration, or a slice for `extension<T> T[]`, whose
+    /// arguments the block's parameters then stand for. A block over one concrete instance, `extension Vector<u8>`, applies
     /// to that instance only. A `static str` takes the blocks of `str`, which
     /// it converts to.
     function extensionsFor(
@@ -426,12 +426,16 @@ export namespace Analyzer {
       let mut instanceDef: Option<Analyzer::DefinitionId> = Option::NONE;
       let mut instanceArguments: Vector<Analyzer::TypeId> = Vector::new<Analyzer::TypeId>();
       let mut isStaticStr: boolean = false;
+      let mut sliceElement: Option<Analyzer::TypeId> = Option::NONE;
 
       if (let Option::SOME(node) = typeStore.get(wanted)) {
         match (node) {
           Analyzer::Type::Instance(instance) -> {
             instanceDef = Option::SOME(instance.definition);
             instanceArguments = Analyzer::TypeBounds::copyTypeIds(&instance.typeArguments);
+          },
+          Analyzer::Type::Slice(element) -> {
+            sliceElement = Option::SOME(element);
           },
           Analyzer::Type::STATIC_STR -> {
             isStaticStr = true;
@@ -463,6 +467,21 @@ export namespace Analyzer {
             extension: *block,
             typeArguments: Vector::new<Analyzer::TypeId>(),
           });
+        } else if (let Option::SOME(element) = sliceElement) {
+          // `extension<T> T[]` stands for the slice of every element type,
+          // `T` being the element.
+          let generic: boolean = Analyzer::TypeBounds::declaredTypeParams(defStore, *block).length() > 0;
+
+          if (generic) {
+            if (let Option::SOME(Analyzer::Type::Slice(_)) = typeStore.get(target)) {
+              let mut elementArguments: Vector<Analyzer::TypeId> = Vector::new<Analyzer::TypeId>();
+              elementArguments.push(element);
+              matches.push(Analyzer::TypeBounds::ExtensionMatch {
+                extension: *block,
+                typeArguments: elementArguments,
+              });
+            }
+          }
         } else if (let Option::SOME(definition) = instanceDef) {
           let generic: boolean = Analyzer::TypeBounds::declaredTypeParams(defStore, *block).length() > 0;
 

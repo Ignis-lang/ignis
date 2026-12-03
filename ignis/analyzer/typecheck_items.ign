@@ -354,7 +354,7 @@ export namespace Analyzer {
             let mut label: String = String::create("declared in another module");
 
             if (headDef.isNone()) {
-              label = `a primitive is extended only in the module of the trait`;
+              label = `a primitive or a slice is extended only in the module of the trait`;
             }
 
             Analyzer::Typecheck::emitDiagnosticLabeled(state, span, DiagnosticCode::EXTENSION_OUTSIDE_OWNING_MODULE, message.toStr(), label.toStr());
@@ -390,6 +390,15 @@ export namespace Analyzer {
             if (let Option::SOME(head) = headDef) {
               if (let Option::SOME(otherHead) = defStore.extensionHeadOf(*other)) {
                 sameTarget = sameTarget || (eitherGeneric && otherHead.raw() == head.raw());
+              }
+            }
+
+            // A generic block over `T[]` overlaps a block over any slice.
+            if (eitherGeneric) {
+              if (let Option::SOME(Analyzer::Type::Slice(_)) = typeStore.get(target)) {
+                if (let Option::SOME(Analyzer::Type::Slice(_)) = typeStore.get(otherTarget)) {
+                  sameTarget = true;
+                }
               }
             }
           }

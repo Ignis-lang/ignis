@@ -1,0 +1,96 @@
+// e2e: std
+// An extension block over `T[]` gives every slice, and every fixed array
+// through its slice view, the block's methods. It is monomorphized per element
+// type, and the built-in `length()` still answers on the same receivers.
+import Io from "std::io";
+
+@implements(Eq)
+record Point {
+  public x: i32;
+  public y: i32;
+
+  equals(&self, other: &Point): boolean {
+    return self.x == other.x && self.y == other.y;
+  }
+}
+
+extension<T: Eq> T[] {
+  indexOf(&self, value: T): Option<u64> {
+    let items: T[] = *self;
+    let mut index: u64 = 0;
+
+    while (index < items.length()) {
+      if (@eq<T>(&items[index], &value)) {
+        return Option::SOME(index);
+      }
+
+      index += 1;
+    }
+
+    return Option::NONE;
+  }
+
+  contains(&self, value: T): boolean {
+    return self.indexOf(value).isSome();
+  }
+}
+
+const COLORS: char[6] = ['r', 'o', 'y', 'g', 'b', 'v'];
+
+function show(label: str, found: Option<u64>): void {
+  match (found) {
+    Option::SOME(index) -> Io::println(`${label}: SOME(${index})`.toStr()),
+    Option::NONE -> Io::println(`${label}: NONE`.toStr()),
+  };
+}
+
+function firstOf(colors: char[], color: char): Option<u64> {
+  return colors.indexOf(color);
+}
+
+function throughReference(numbers: &i32[4]): Option<u64> {
+  return numbers.indexOf(20);
+}
+
+record Palette {
+  public colors: char[6];
+}
+
+function main(): i32 {
+  show("g in COLORS", COLORS.indexOf('g'));
+  show("x in COLORS", COLORS.indexOf('x'));
+  show("v through a slice parameter", firstOf(COLORS, 'v'));
+
+  let numbers: i32[4] = [10, 20, 30, 40];
+  show("30 in numbers", numbers.indexOf(30));
+  Io::println(`numbers contains 40: ${numbers.contains(40)}`.toStr());
+  Io::println(`numbers contains 41: ${numbers.contains(41)}`.toStr());
+
+  show("20 through a reference", throughReference(&numbers));
+
+  let palette: Palette = Palette { colors: COLORS };
+  show("b in a field", palette.colors.indexOf('b'));
+
+  let words: str[3] = ["red", "green", "blue"];
+  show("green in words", words.indexOf("green"));
+
+  let mut values: Vector<i32> = Vector::new<i32>();
+  values.push(7);
+  values.push(8);
+  values.push(9);
+  let view: i32[] = values.toSlice();
+  show("9 in view", view.indexOf(9));
+  show("5 in view", view.indexOf(5));
+  Io::println(`view length: ${view.length()}`.toStr());
+
+  let points: Point[2] = [Point { x: 1, y: 2 }, Point { x: 3, y: 4 }];
+  show("(3, 4) in points", points.indexOf(Point { x: 3, y: 4 }));
+  show("(5, 6) in points", points.indexOf(Point { x: 5, y: 6 }));
+
+  let mut pointList: Vector<Point> = Vector::new<Point>();
+  pointList.push(Point { x: 1, y: 2 });
+  let pointView: Point[] = pointList.toSlice();
+  Io::println(`(1, 2) in pointList: ${pointView.contains(Point { x: 1, y: 2 })}`.toStr());
+
+  return 0;
+}
