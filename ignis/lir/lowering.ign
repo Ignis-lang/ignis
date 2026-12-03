@@ -4107,10 +4107,55 @@ export namespace LirLowering {
 
     LirLowering::emitFieldOverwriteDrop(dropSchedules, function_, state, assignId, &targetPtr, targetType);
 
+    // The new value is already evaluated, so a right-hand side that reads the
+    // old one (`*r = combine(*r)`) still sees it; the old value is dropped
+    // right before the store that replaces it.
+    if (LirLowering::isReferenceDereferenceTarget(typeStore, hirStore, assignNode.target)) {
+      if (Borrowck::needsDropType(defStore, typeStore, targetType)) {
+        LirLowering::pushInstr(function_, state, Lir::Instr::DropInPlace(Lir::InstrDropInPlace {
+          ptr: Lir::copyOperand(&targetPtr),
+          ty: targetType,
+        }));
+      }
+    }
+
     LirLowering::pushInstr(function_, state, Lir::Instr::StorePtr(Lir::InstrStorePtr {
       ptr: targetPtr,
       value: stored,
     }));
+  }
+
+  /// Whether an assignment target is `*reference` (written directly, through
+  /// an auto-deref'd `&mut T` local, or through a call returning `&mut T`).
+  /// A reference always points at an initialized value, so the store replaces
+  /// something that has to be dropped. A dereference of a raw pointer is not
+  /// one: its slot may be uninitialized storage (`Vector` and `Memory` buffers
+  /// write through it before the slot holds a value), so it is never dropped.
+  function isReferenceDereferenceTarget(
+    typeStore: &mut Analyzer::TypeStore,
+    hirStore: &Hir::HirStore,
+    target: Hir::HirId,
+  ): boolean {
+    let Option::SOME(targetNode) = hirStore.get(target) else {
+      return false;
+    };
+
+    let Hir::HirKind::Dereference(inner) = &targetNode.kind else {
+      return false;
+    };
+
+    let Option::SOME(innerNode) = hirStore.get(inner) else {
+      return false;
+    };
+
+    let Option::SOME(innerType) = typeStore.get(innerNode.typeId) else {
+      return false;
+    };
+
+    return match (innerType) {
+      Analyzer::Type::Reference(_) -> true,
+      _ -> false,
+    };
   }
 
   function booleanTypeId(typeStore: &mut Analyzer::TypeStore): Analyzer::TypeId {

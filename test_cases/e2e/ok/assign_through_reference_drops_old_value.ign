@@ -1,0 +1,74 @@
+// e2e: std
+// Assigning through a reference drops the old value exactly once, after the
+// new value is evaluated and before it is stored: `*r = v`, `r = v` on a
+// `&mut T` local, `call() = v`, `*call() = v`, a field behind a `&mut`, and a
+// generic `&mut T`. A write through a raw pointer never drops: its slot may be
+// uninitialized.
+import Io from "std::io";
+import Memory from "std::memory";
+
+@implements(Drop)
+record Tracked {
+  public id: i32;
+
+  drop(&mut self): void {
+    Io::println(`drop ${self.id}`.toStr());
+  }
+}
+
+record Holder {
+  public item: Tracked;
+
+  public itemRef(&mut self): &mut Tracked {
+    return &mut self.item;
+  }
+}
+
+function make(id: i32): Tracked {
+  Io::println(`make ${id}`.toStr());
+  return Tracked { id: id };
+}
+
+function replaceDeref(slot: &mut Tracked, id: i32): void {
+  *slot = make(id);
+}
+
+function replaceAuto(slot: &mut Tracked, id: i32): void {
+  slot = make(id);
+}
+
+function replaceGeneric<T>(slot: &mut T, value: T): void {
+  *slot = value;
+}
+
+function replaceField(holder: &mut Holder, id: i32): void {
+  holder.item = make(id);
+}
+
+function main(): i32 {
+  let mut first: Tracked = Tracked { id: 1 };
+  replaceDeref(&mut first, 2);
+  Io::println("a");
+  replaceAuto(&mut first, 3);
+  Io::println("b");
+  replaceGeneric<Tracked>(&mut first, Tracked { id: 4 });
+  Io::println("c");
+
+  let mut holder: Holder = Holder { item: Tracked { id: 10 } };
+  holder.itemRef() = make(11);
+  Io::println("d");
+  *holder.itemRef() = make(12);
+  Io::println("e");
+  replaceField(&mut holder, 13);
+  Io::println("f");
+
+  let mut storage: *mut Tracked = Memory::allocate<Tracked>(@sizeOf<Tracked>());
+  *storage = Tracked { id: 20 };
+  Io::println("g");
+  storage[0] = Tracked { id: 21 };
+  Io::println("h");
+  @dropInPlace<Tracked>(storage);
+  Memory::free(storage as *mut u8);
+
+  return 0;
+}

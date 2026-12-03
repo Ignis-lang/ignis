@@ -1,0 +1,26 @@
+// e2e: std
+// Replacing a `String` through a `&mut String`, through a `&mut` into a
+// Vector, and with `Vector::set` frees the old buffer exactly once; the
+// fixture run fails on a leak or a double free.
+import Io from "std::io";
+
+function replaceText(slot: &mut String, text: String): void {
+  *slot = text;
+}
+
+function main(): i32 {
+  let mut text: String = String::create("alpha-long-string");
+  replaceText(&mut text, String::create("beta-long-string"));
+
+  let mut words: Vector<String> = Vector::new<String>();
+  words.push(String::create("gamma-long-string"));
+  words.push(String::create("delta-long-string"));
+  *words.getMut(0).unwrap() = String::create("epsilon-long-string");
+  words.set(1, String::create("zeta-long-string"));
+
+  Io::println(text.toStr());
+  Io::println(words.get(0).unwrap().toStr());
+  Io::println(words.get(1).unwrap().toStr());
+
+  return 0;
+}
