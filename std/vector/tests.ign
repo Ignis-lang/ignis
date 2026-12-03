@@ -560,3 +560,131 @@ function sortDropsEachElementExactlyOnce(): void {
 
   Test::assertEq<i32>(drops, 123);
 }
+
+const COLORS: char[6] = ['r', 'o', 'y', 'g', 'b', 'v'];
+
+record Point {
+  public x: i32;
+  public y: i32;
+}
+
+@test
+function arrayIndexOfFindsTheColor(): void {
+  let color: char = 'g';
+  let target: u64 = COLORS.indexOf(color).unwrap();
+
+  Test::assertEq<u64>(target, 3);
+  Test::assert(COLORS.indexOf('x').isNone());
+  Test::assertEq<u64>(COLORS.indexOf('r').unwrap(), 0);
+  Test::assertEq<u64>(COLORS.indexOf('v').unwrap(), 5);
+}
+
+@test
+function arrayLastIndexOfFindsTheLastMatch(): void {
+  let numbers: i32[5] = [4, 7, 4, 9, 4];
+
+  Test::assertEq<u64>(numbers.indexOf(4).unwrap(), 0);
+  Test::assertEq<u64>(numbers.lastIndexOf(4).unwrap(), 4);
+  Test::assertEq<u64>(numbers.lastIndexOf(7).unwrap(), 1);
+  Test::assert(numbers.lastIndexOf(5).isNone());
+}
+
+@test
+function arrayContainsReportsMembership(): void {
+  let words: str[3] = ["red", "green", "blue"];
+
+  Test::assert(words.contains("green"));
+  Test::assert(!words.contains("pink"));
+  Test::assert(COLORS.contains('o'));
+}
+
+@test
+function sliceFromVectorSupportsTheSameMethods(): void {
+  let mut values: Vector<i32> = Vector::new<i32>();
+  values.push(10);
+  values.push(20);
+  values.push(30);
+  values.push(20);
+
+  let view: i32[] = values.toSlice();
+
+  Test::assertEq<u64>(view.indexOf(20).unwrap(), 1);
+  Test::assertEq<u64>(view.lastIndexOf(20).unwrap(), 3);
+  Test::assert(view.contains(30));
+  Test::assert(!view.contains(40));
+}
+
+@test
+function emptySliceHasNoMatches(): void {
+  let values: Vector<i32> = Vector::new<i32>();
+  let view: i32[] = values.toSlice();
+
+  Test::assert(view.indexOf(1).isNone());
+  Test::assert(view.lastIndexOf(1).isNone());
+  Test::assert(!view.contains(1));
+  Test::assert(view.findIndex((item: &i32): boolean -> {
+  return true;
+}).isNone());
+  Test::assert(!view.any((item: &i32): boolean -> {
+  return true;
+}));
+  Test::assert(view.all((item: &i32): boolean -> {
+    return false;
+  }));
+  Test::assertEq<u64>(view.count((item: &i32): boolean -> {
+  return true;
+}), 0);
+  Test::assert(view.get(0).isNone());
+}
+
+@test
+function arrayPredicateMethodsWorkOnRecords(): void {
+  let points: Point[3] = [Point { x: 1, y: 2 }, Point { x: 3, y: 4 }, Point { x: 5, y: 4 }];
+
+  Test::assertEq<u64>(points.findIndex((point: &Point): boolean -> {
+  return point.y == 4;
+}).unwrap(), 1);
+  Test::assert(points.findIndex((point: &Point): boolean -> {
+  return point.y == 9;
+}).isNone());
+  Test::assert(points.any((point: &Point): boolean -> {
+    return point.x == 5;
+  }));
+  Test::assert(!points.any((point: &Point): boolean -> {
+  return point.x == 6;
+}));
+  Test::assert(points.all((point: &Point): boolean -> {
+    return point.x > 0;
+  }));
+  Test::assert(!points.all((point: &Point): boolean -> {
+  return point.x > 1;
+}));
+  Test::assertEq<u64>(points.count((point: &Point): boolean -> {
+  return point.y == 4;
+}), 2);
+}
+
+@test
+function arrayGetReturnsAReferenceOrNone(): void {
+  let points: Point[2] = [Point { x: 1, y: 2 }, Point { x: 3, y: 4 }];
+  let numbers: i32[3] = [7, 8, 9];
+
+  Test::assertEq<i32>(points.get(1).unwrap().x, 3);
+  Test::assert(points.get(2).isNone());
+  Test::assertEq<i32>(*numbers.get(0).unwrap(), 7);
+  Test::assert(numbers.get(3).isNone());
+}
+
+@test
+function vectorSearchesMatchTheSliceOnes(): void {
+  let mut values: Vector<i32> = Vector::new<i32>();
+  values.push(5);
+  values.push(6);
+  values.push(5);
+
+  Test::assertEq<u64>(values.toSlice().indexOf(5).unwrap(), 0);
+  Test::assertEq<u64>(indexOf<i32>(&values, 5).unwrap(), 0);
+  Test::assertEq<u64>(lastIndexOf<i32>(&values, 5).unwrap(), 2);
+  Test::assert(contains<i32>(&values, 6));
+  Test::assert(!contains<i32>(&values, 7));
+}

@@ -180,6 +180,8 @@ function main(): i32 {
 - Growth: geometric (`capacity *= 2`, minimum 1).
 - Higher-order: `forEach`, `forEachMut`, `filter`, `any`, `all`, `findIndex`, `count`, `reduce`, `map`, `flatMap`. `filter`, `reduce`, `sorted` and `take` consume the vector; clone it first to keep the original.
 - Numeric aggregates (free functions per numeric type): `sum`, `product`, `min`, `max`, `average`.
+- Searches by value (`T: Eq`): free functions `indexOf<T>(&values, value)`, `lastIndexOf`, `contains`, because a `Vector<T>` method cannot add the bound.
+- Fixed arrays `T[N]` and slices `T[]` have `indexOf`, `lastIndexOf`, `contains` (`T: Eq`) and `findIndex`, `any`, `all`, `count`, `get` as methods, declared by `extension<T> T[]` blocks in this module: `COLORS.indexOf('g')`.
 
 ### `std::sort`
 

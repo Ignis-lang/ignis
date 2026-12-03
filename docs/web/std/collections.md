@@ -178,6 +178,42 @@ function main(): i32 {
 }
 ```
 
+### Searching by value, and arrays and slices
+
+`indexOf`, `lastIndexOf` and `contains` compare elements with `Eq`, and a `Vector<T>` method cannot
+add that bound to `T`. They are free functions on a vector (`indexOf(&values, 5)`, which needs the
+type argument written, `indexOf<i32>(&values, 5)`), and methods on fixed arrays (`T[N]`) and
+slices (`T[]`). `values.toSlice().indexOf(5)` is the same search through the slice.
+
+Fixed arrays and slices also have the read-only methods `findIndex`, `any`, `all`, `count` and
+`get(index)`, named and behaving like the `Vector` ones. They need no bound on the element type.
+Searches return `Option<u64>`.
+
+```ignis
+import Io from "std::io";
+
+const COLORS: char[6] = ['r', 'o', 'y', 'g', 'b', 'v'];
+
+function main(): i32 {
+    let target: u64 = COLORS.indexOf('g').unwrap();
+    Io::println(String::create(target)); // 3
+    Io::println(COLORS.indexOf('x').isNone() ? "not a color" : "color"); // not a color
+    Io::println(COLORS.contains('v') ? "has v" : "no v"); // has v
+
+    let numbers: i32[5] = [4, 7, 4, 9, 4];
+    Io::println(String::create(numbers.lastIndexOf(4).unwrap())); // 4
+    Io::println(String::create(numbers.count((x: &i32): boolean -> { return *x == 4; }))); // 3
+
+    let mut values: Vector<i32> = Vector::new<i32>();
+    values.push(5);
+    values.push(6);
+    Io::println(String::create(indexOf<i32>(&values, 6).unwrap())); // 1
+    Io::println(String::create(*values.toSlice().get(0).unwrap())); // 5
+
+    return 0;
+}
+```
+
 ## HashMap
 
 `HashMap<K, V>` needs keys that implement `Hash` and `Eq`. The integer types, `boolean`, `char`,

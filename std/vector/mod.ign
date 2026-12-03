@@ -89,6 +89,15 @@
 //! `min` and `max` compare with `<` and `>`: with `f64`/`f32` a `NaN` never replaces the
 //! current best, so a `NaN` first element is returned as is.
 //!
+//! ## Arrays and Slices
+//!
+//! `extension<T> T[]` blocks in this module give every fixed array `T[N]` and slice `T[]` the
+//! read-only methods `indexOf`, `lastIndexOf`, `contains` (these need `T: Eq`, compared with
+//! `@eq`), `findIndex`, `any`, `all`, `count` and `get`, with the names and semantics of the
+//! `Vector` ones: `COLORS.indexOf('g')`. A `Vector<T>` method cannot add the `T: Eq` bound, so
+//! the vector searches are the free functions `indexOf<T>(&values, value)`, `lastIndexOf` and
+//! `contains`, equivalent to `values.toSlice().indexOf(value)`.
+//!
 //! ## Safety Notes
 //!
 //! This container performs manual memory management and raw pointer writes.
@@ -992,6 +1001,240 @@ export record Vector<@owns T> {
     self.length = 0;
     self.capacity = 0;
   }
+}
+
+// Read-only search methods for fixed arrays `T[N]` and slices `T[]`, with the names and
+// semantics of the same `Vector<T>` methods. A fixed array is handed to a method as the slice
+// over it, so one block serves both. A block over a slice has no declaring module and no
+// `Type::method` path: these are reached with `value.method(...)` only.
+//
+// `Vector<T>` gets the `T: Eq` searches as free functions (`indexOf(&values, x)`) because a
+// `Vector<T>` method cannot add a bound to `T`; `values.toSlice().indexOf(x)` is equivalent.
+
+/// Search methods that compare elements with `Eq`, available on every `T[]` and `T[N]`.
+///
+/// Elements are compared with `@eq<T>(&element, &value)`.
+extension<T: Eq> T[] {
+  /// Returns the index of the first element equal to `value`, or `Option::NONE`.
+  ///
+  /// # Example
+  ///
+  /// ```ignis
+  ///
+  /// const COLORS: char[6] = ['r', 'o', 'y', 'g', 'b', 'v'];
+  ///
+  /// function main(): i32 {
+  ///   let target: u64 = COLORS.indexOf('g').unwrap(); // 3
+  ///   let missing: Option<u64> = COLORS.indexOf('x'); // NONE
+  ///   return 0;
+  /// }
+  /// ```
+  indexOf(&self, value: T): Option<u64> {
+    let items: T[] = *self;
+    let mut index: u64 = 0;
+
+    while (index < items.length()) {
+      if (@eq<T>(&items[index], &value)) {
+        return Option::SOME(index);
+      }
+
+      index += 1;
+    }
+
+    return Option::NONE;
+  }
+
+  /// Returns the index of the last element equal to `value`, or `Option::NONE`.
+  ///
+  /// # Example
+  ///
+  /// ```ignis
+  ///
+  /// let numbers: i32[4] = [4, 7, 4, 9];
+  /// let last: Option<u64> = numbers.lastIndexOf(4); // SOME(2)
+  /// ```
+  lastIndexOf(&self, value: T): Option<u64> {
+    let items: T[] = *self;
+    let mut index: u64 = items.length();
+
+    while (index > 0) {
+      index -= 1;
+
+      if (@eq<T>(&items[index], &value)) {
+        return Option::SOME(index);
+      }
+    }
+
+    return Option::NONE;
+  }
+
+  /// Returns `true` when some element equals `value`.
+  ///
+  /// # Example
+  ///
+  /// ```ignis
+  ///
+  /// let words: str[2] = ["red", "green"];
+  /// let found: boolean = words.contains("green"); // true
+  /// ```
+  contains(&self, value: T): boolean {
+    return self.indexOf(value).isSome();
+  }
+}
+
+/// Predicate and lookup methods available on every `T[]` and `T[N]`.
+extension<T> T[] {
+  /// Returns the index of the first element for which `predicate` returns `true`.
+  ///
+  /// # Example
+  ///
+  /// ```ignis
+  ///
+  /// let numbers: i32[3] = [1, 2, 3];
+  /// let index: Option<u64> = numbers.findIndex((x: &i32): boolean -> { return *x == 2; }); // SOME(1)
+  /// ```
+  findIndex(&self, @noescape predicate: (&T) -> boolean): Option<u64> {
+    let items: T[] = *self;
+    let mut index: u64 = 0;
+
+    while (index < items.length()) {
+      if (predicate(&items[index])) {
+        return Option::SOME(index);
+      }
+
+      index += 1;
+    }
+
+    return Option::NONE;
+  }
+
+  /// Returns `true` when `predicate` holds for at least one element; `false` when empty.
+  ///
+  /// # Example
+  ///
+  /// ```ignis
+  ///
+  /// let numbers: i32[3] = [1, 2, 3];
+  /// let anyEven: boolean = numbers.any((x: &i32): boolean -> { return *x % 2 == 0; }); // true
+  /// ```
+  any(&self, @noescape predicate: (&T) -> boolean): boolean {
+    return self.findIndex(predicate).isSome();
+  }
+
+  /// Returns `true` when `predicate` holds for every element; `true` when empty.
+  ///
+  /// # Example
+  ///
+  /// ```ignis
+  ///
+  /// let numbers: i32[3] = [1, 2, 3];
+  /// let allPositive: boolean = numbers.all((x: &i32): boolean -> { return *x > 0; }); // true
+  /// ```
+  all(&self, @noescape predicate: (&T) -> boolean): boolean {
+    let items: T[] = *self;
+    let mut index: u64 = 0;
+
+    while (index < items.length()) {
+      if (!predicate(&items[index])) {
+        return false;
+      }
+
+      index += 1;
+    }
+
+    return true;
+  }
+
+  /// Returns the number of elements for which `predicate` returns `true`.
+  ///
+  /// # Example
+  ///
+  /// ```ignis
+  ///
+  /// let numbers: i32[4] = [1, 2, 3, 4];
+  /// let evens: u64 = numbers.count((x: &i32): boolean -> { return *x % 2 == 0; }); // 2
+  /// ```
+  count(&self, @noescape predicate: (&T) -> boolean): u64 {
+    let items: T[] = *self;
+    let mut total: u64 = 0;
+    let mut index: u64 = 0;
+
+    while (index < items.length()) {
+      if (predicate(&items[index])) {
+        total += 1;
+      }
+
+      index += 1;
+    }
+
+    return total;
+  }
+
+  /// Returns a reference to the element at `index`, or `Option::NONE` when out of range.
+  ///
+  /// # Example
+  ///
+  /// ```ignis
+  ///
+  /// let numbers: i32[2] = [7, 8];
+  /// let second: Option<&i32> = numbers.get(1); // SOME(&8)
+  /// let missing: Option<&i32> = numbers.get(2); // NONE
+  /// ```
+  get(&self, index: u64): Option<&T> {
+    let items: T[] = *self;
+
+    if (index < items.length()) {
+      return Option::SOME(&items[index]);
+    }
+
+    return Option::NONE;
+  }
+}
+
+/// Returns the index of the first element of `values` equal to `value`, or `Option::NONE`.
+///
+/// A free function because a `Vector<T>` method cannot add the `T: Eq` bound.
+/// Equivalent to `values.toSlice().indexOf(value)`.
+///
+/// # Example
+///
+/// ```ignis
+///
+/// let mut values: Vector<i32> = Vector::new<i32>();
+/// values.push(5);
+/// let index: Option<u64> = indexOf<i32>(&values, 5); // SOME(0)
+/// ```
+export function indexOf<T: Eq>(values: &Vector<T>, value: T): Option<u64> {
+  return values.toSlice().indexOf(value);
+}
+
+/// Returns the index of the last element of `values` equal to `value`, or `Option::NONE`.
+///
+/// # Example
+///
+/// ```ignis
+///
+/// let mut values: Vector<i32> = Vector::new<i32>();
+/// values.push(5);
+/// values.push(5);
+/// let index: Option<u64> = lastIndexOf<i32>(&values, 5); // SOME(1)
+/// ```
+export function lastIndexOf<T: Eq>(values: &Vector<T>, value: T): Option<u64> {
+  return values.toSlice().lastIndexOf(value);
+}
+
+/// Returns `true` when some element of `values` equals `value`.
+///
+/// # Example
+///
+/// ```ignis
+///
+/// let mut values: Vector<i32> = Vector::new<i32>();
+/// values.push(5);
+/// let found: boolean = contains<i32>(&values, 5); // true
+/// ```
+export function contains<T: Eq>(values: &Vector<T>, value: T): boolean {
+  return values.toSlice().contains(value);
 }
 
 // Numeric aggregates over `Vector<T>`: free functions overloaded per numeric type, because a
