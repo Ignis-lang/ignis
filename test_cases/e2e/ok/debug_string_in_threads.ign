@@ -1,0 +1,28 @@
+// e2e: std
+// Every thread that formats with `@debugString` has its own text buffer, and
+// each is freed when its thread ends: valgrind sees nothing still reachable.
+import Io from "std::io";
+import JoinHandle, Thread from "std::thread";
+
+record Point {
+  x: i32;
+  y: i32;
+}
+
+function describe(seed: i32): u64 {
+  let point: Point = Point { x: seed, y: seed + 1 };
+  let text: String = @debugString<Point>(&point);
+
+  return text.length();
+}
+
+function main(): i32 {
+  let first: JoinHandle<u64> = Thread::spawn<u64>((): u64 -> describe(1));
+  let second: JoinHandle<u64> = Thread::spawn<u64>((): u64 -> describe(20));
+  let local: u64 = describe(300);
+  let total: u64 = first.join() + second.join() + local;
+
+  Io::println(`${total}`);
+
+  return total as i32;
+}

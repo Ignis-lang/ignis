@@ -501,38 +501,43 @@ export namespace CodegenQbe {
     return Option::NONE;
   }
 
-  /// Whether `ty`, looking through pointers and references, is a slice.
-  function sliceBehind(
+  /// How many pointers or references `ty` goes through to reach a slice:
+  /// `Some(0)` for a slice itself, `Some(1)` for `&T[]` or `*T[]`, and `NONE`
+  /// when no slice is behind `ty`.
+  function sliceIndirections(
     defStore: &mut Analyzer::DefinitionStore,
     typeStore: &mut Analyzer::TypeStore,
     ty: Analyzer::TypeId,
-  ): boolean {
+  ): Option<u64> {
     let mut current: Analyzer::TypeId = ty;
+    let mut levels: u64 = 0;
 
     while (true) {
       let resolved: Analyzer::TypeId = CodegenQbe::resolveType(defStore, typeStore, current);
 
       let Option::SOME(typeNode) = typeStore.get(resolved) else {
-        return false;
+        return Option::NONE;
       };
 
       match (typeNode) {
         Analyzer::Type::Slice(_) -> {
-          return true;
+          return Option::SOME(levels);
         },
         Analyzer::Type::Pointer(pointer) -> {
           current = pointer.pointee;
+          levels += 1;
         },
         Analyzer::Type::Reference(reference) -> {
           current = reference.referent;
+          levels += 1;
         },
         _ -> {
-          return false;
+          return Option::NONE;
         },
       };
     }
 
-    return false;
+    return Option::NONE;
   }
 
   /// The size in bytes of a value of `ty`, computed by the emitter's own
@@ -2910,7 +2915,7 @@ export namespace CodegenQbe {
         CodegenQbe::qbeEmitPanicMessage(emitter, defStore, typeStore, symbols, function_, &node, hooks);
       },
       Lir::Instr::DebugText(node) -> {
-        CodegenQbe::qbeEmitDebugText(emitter, defStore, typeStore, symbols, function_, &node);
+        CodegenQbe::qbeEmitDebugText(emitter, defStore, typeStore, symbols, function_, &node, hooks);
       },
       Lir::Instr::Drop(node) -> {
         CodegenQbe::qbeEmitDrop(emitter, defStore, typeStore, function_, node.local);
@@ -5910,9 +5915,17 @@ export namespace CodegenQbe {
     }
 
     // A slice is the two words `{ data, len }` (see `docs/ABI.md`), so field 0
-    // is its `data` pointer at offset 0 and any other index its `len` one word
-    // later, as `CodegenC::fieldMemberForType` names them.
-    if (CodegenQbe::sliceBehind(defStore, typeStore, baseType)) {
+    // is its `data` pointer at offset 0 and index 1 its `len` one word later,
+    // as `CodegenC::fieldMemberForType` names them. A base behind more than
+    // one pointer holds the address of the slice's address, not of the
+    // slice, and no other field exists: both fail the unit closed instead of
+    // addressing the wrong word.
+    if (let Option::SOME(levels) = CodegenQbe::sliceIndirections(defStore, typeStore, baseType)) {
+      if (levels > 1 || node.fieldIndex > 1) {
+        CodegenQbe::failNamed(emitter, "GetFieldPtr");
+        return;
+      }
+
       let Option::SOME(sliceAddress) = CodegenQbe::valueOperand(emitter, defStore, typeStore, symbols, function_, &node.base) else {
         return;
       };
@@ -7516,6 +7529,11 @@ export namespace CodegenQbe {
     let mut format: String = String::create("panic at %s: %s\n");
     let mut arguments: String = String::new();
 
+    // The bytes of a `String` message and their count, written with `write`
+    // because `%.*s` stops at a NUL byte inside them.
+    let mut countedData: String = String::new();
+    let mut countedLength: String = String::new();
+
     if (let Option::SOME(operand) = &node.operand) {
       let Option::SOME(value) = CodegenQbe::valueOperand(emitter, defStore, typeStore, symbols, function_, &operand) else {
         return;
@@ -7544,14 +7562,13 @@ export namespace CodegenQbe {
         let lengthField: String = CodegenQbe::qbeAddressOffset(emitter, &value, lengthOffset);
         let data: String = CodegenQbe::freshTemp(emitter);
         let wideLength: String = CodegenQbe::freshTemp(emitter);
-        let length: String = CodegenQbe::freshTemp(emitter);
 
         emitter.out.pushStr(`    ${data.toStr()} =l loadl ${dataField.toStr()}\n`.toStr());
         emitter.out.pushStr(`    ${wideLength.toStr()} =l loadl ${lengthField.toStr()}\n`.toStr());
-        emitter.out.pushStr(`    ${length.toStr()} =w copy ${wideLength.toStr()}\n`.toStr());
 
-        format = String::create("panic at %s: %.*s\n");
-        arguments = `, w ${length.toStr()}, l ${data.toStr()}`;
+        format = String::create("panic at %s: ");
+        countedData = data.clone();
+        countedLength = wideLength.clone();
       } else {
         arguments = `, l ${value.toStr()}`;
       }
@@ -7564,6 +7581,14 @@ export namespace CodegenQbe {
     let formatSymbol: String = CodegenQbe::internString(emitter, &format);
 
     emitter.out.pushStr(`    call $dprintf(w 2, l ${formatSymbol.toStr()}, ..., l ${location.toStr()}${arguments.toStr()})\n`.toStr());
+
+    if (countedData.length() > 0) {
+      let newline: String = CodegenQbe::qbeInternText(emitter, "\n");
+
+      emitter.out.pushStr(`    call $write(w 2, l ${countedData.toStr()}, l ${countedLength.toStr()})\n`.toStr());
+      emitter.out.pushStr(`    call $write(w 2, l ${newline.toStr()}, l 1)\n`.toStr());
+    }
+
     emitter.out.pushStr("    call $exit(w 101)\n");
   }
 
@@ -7576,14 +7601,16 @@ export namespace CodegenQbe {
     symbols: &mut Analyzer::SymbolTable,
     function_: &Lir::FunctionLir,
     node: &Lir::InstrDebugText,
+    hooks: &mut CodegenC::RuntimeHooks,
   ): void {
     let Option::SOME(source) = CodegenQbe::valueOperand(emitter, defStore, typeStore, symbols, function_, &node.source) else {
       return;
     };
 
     let entry: String = `ignis_debug_text_t${node.ty.raw()}`;
+    let site: String = CodegenQbe::qbeLocationSymbol(emitter, hooks, function_.span);
 
-    emitter.out.pushStr(`    %t${node.dest.raw()} =l call $${entry.toStr()}(l ${source.toStr()})\n`.toStr());
+    emitter.out.pushStr(`    %t${node.dest.raw()} =l call $${entry.toStr()}(l ${source.toStr()}, l ${site.toStr()})\n`.toStr());
   }
 
   function qbeInternText(emitter: &mut CodegenQbe::Emitter, text: str): String {
@@ -8033,7 +8060,7 @@ export namespace CodegenQbe {
       return;
     }
 
-    let oom: String = CodegenQbe::qbeInternText(emitter, "panic: out of memory\n");
+    let oom: String = CodegenQbe::qbeInternText(emitter, "panic at %s: out of memory\n");
     let empty: String = CodegenQbe::qbeInternText(emitter, "");
     let dotZero: String = CodegenQbe::qbeInternText(emitter, ".0");
     let fmtSigned: String = CodegenQbe::qbeInternText(emitter, "%lld");
@@ -8051,6 +8078,35 @@ export namespace CodegenQbe {
     emitter.out.pushStr("thread data $ignis_debug_data = align 8 { l 0 }\n");
     emitter.out.pushStr("thread data $ignis_debug_length = align 8 { l 0 }\n");
     emitter.out.pushStr("thread data $ignis_debug_capacity = align 8 { l 0 }\n");
+    emitter.out.pushStr("thread data $ignis_debug_site = align 8 { l 0 }\n");
+    emitter.out.pushStr("data $ignis_debug_key = align 8 { l 0 }\n");
+    emitter.out.pushStr("data $ignis_debug_once = align 8 { l 0 }\n");
+    emitter.out.pushStr("\n");
+    emitter.out.pushStr("function $ignis_debug_release(l %unused) {\n");
+    emitter.out.pushStr("@start\n");
+    emitter.out.pushStr("    %dataSlot =l copy thread $ignis_debug_data\n");
+    emitter.out.pushStr("    %lengthSlot =l copy thread $ignis_debug_length\n");
+    emitter.out.pushStr("    %capacitySlot =l copy thread $ignis_debug_capacity\n");
+    emitter.out.pushStr("    %data =l loadl %dataSlot\n");
+    emitter.out.pushStr("    call $free(l %data)\n");
+    emitter.out.pushStr("    storel 0, %dataSlot\n");
+    emitter.out.pushStr("    storel 0, %lengthSlot\n");
+    emitter.out.pushStr("    storel 0, %capacitySlot\n");
+    emitter.out.pushStr("    ret\n");
+    emitter.out.pushStr("}\n");
+    emitter.out.pushStr("\n");
+    emitter.out.pushStr("function $ignis_debug_release_at_exit() {\n");
+    emitter.out.pushStr("@start\n");
+    emitter.out.pushStr("    call $ignis_debug_release(l 0)\n");
+    emitter.out.pushStr("    ret\n");
+    emitter.out.pushStr("}\n");
+    emitter.out.pushStr("\n");
+    emitter.out.pushStr("function $ignis_debug_register() {\n");
+    emitter.out.pushStr("@start\n");
+    emitter.out.pushStr("    call $pthread_key_create(l $ignis_debug_key, l $ignis_debug_release)\n");
+    emitter.out.pushStr("    call $atexit(l $ignis_debug_release_at_exit)\n");
+    emitter.out.pushStr("    ret\n");
+    emitter.out.pushStr("}\n");
     emitter.out.pushStr("\n");
     emitter.out.pushStr("function $ignis_debug_put(l %text, l %count) {\n");
     emitter.out.pushStr("@start\n");
@@ -8079,12 +8135,17 @@ export namespace CodegenQbe {
     emitter.out.pushStr("    %grown =l call $realloc(l %old, l %capacity)\n");
     emitter.out.pushStr("    jnz %grown, @store, @failed\n");
     emitter.out.pushStr("@failed\n");
-    emitter.out.pushStr(`    call $dprintf(w 2, l ${oom.toStr()}, ...)\n`.toStr());
+    emitter.out.pushStr("    %siteSlot =l copy thread $ignis_debug_site\n");
+    emitter.out.pushStr("    %site =l loadl %siteSlot\n");
+    emitter.out.pushStr(`    call $dprintf(w 2, l ${oom.toStr()}, ..., l %site)\n`.toStr());
     emitter.out.pushStr("    call $exit(w 101)\n");
     emitter.out.pushStr("    hlt\n");
     emitter.out.pushStr("@store\n");
     emitter.out.pushStr("    storel %grown, %dataSlot\n");
     emitter.out.pushStr("    storel %capacity, %capacitySlot\n");
+    emitter.out.pushStr("    call $pthread_once(l $ignis_debug_once, l $ignis_debug_register)\n");
+    emitter.out.pushStr("    %key =w loadw $ignis_debug_key\n");
+    emitter.out.pushStr("    call $pthread_setspecific(w %key, l %dataSlot)\n");
     emitter.out.pushStr("    jmp @write\n");
     emitter.out.pushStr("@write\n");
     emitter.out.pushStr("    %data =l loadl %dataSlot\n");
@@ -8104,8 +8165,10 @@ export namespace CodegenQbe {
     emitter.out.pushStr("    ret\n");
     emitter.out.pushStr("}\n");
     emitter.out.pushStr("\n");
-    emitter.out.pushStr("function $ignis_debug_begin() {\n");
+    emitter.out.pushStr("function $ignis_debug_begin(l %site) {\n");
     emitter.out.pushStr("@start\n");
+    emitter.out.pushStr("    %siteSlot =l copy thread $ignis_debug_site\n");
+    emitter.out.pushStr("    storel %site, %siteSlot\n");
     emitter.out.pushStr("    %lengthSlot =l copy thread $ignis_debug_length\n");
     emitter.out.pushStr("    storel 0, %lengthSlot\n");
     emitter.out.pushStr(`    call $ignis_debug_put(l ${empty.toStr()}, l 0)\n`.toStr());
@@ -8365,7 +8428,7 @@ export namespace CodegenQbe {
 
     while (entryIndex < roots.length()) {
       if (let Option::SOME(raw) = roots.get(entryIndex)) {
-        emitter.out.pushStr(`function l $ignis_debug_text_t${*raw}(l %value) {\n@start\n    call $ignis_debug_begin()\n    call $ignis_debug_t${*raw}(l %value)\n    %slot =l copy thread $ignis_debug_data\n    %data =l loadl %slot\n    ret %data\n}\n\n`.toStr());
+        emitter.out.pushStr(`function l $ignis_debug_text_t${*raw}(l %value, l %site) {\n@start\n    call $ignis_debug_begin(l %site)\n    call $ignis_debug_t${*raw}(l %value)\n    %slot =l copy thread $ignis_debug_data\n    %data =l loadl %slot\n    ret %data\n}\n\n`.toStr());
       }
 
       entryIndex += 1;

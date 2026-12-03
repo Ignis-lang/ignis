@@ -3671,6 +3671,10 @@ export namespace CodegenC {
         let mut messageFormat: str = "%s";
         let mut messageArguments: String = String::new();
         let mut handlerMessage: String = String::new();
+        // The bytes of a `String` message and their count: they are written
+        // with `fwrite`, because `%.*s` stops at a NUL byte inside them.
+        let mut countedData: String = String::new();
+        let mut countedLength: String = String::new();
 
         if (let Option::SOME(operand) = &node.operand) {
           let value: String = CodegenC::formatOperand(defStore, typeStore, symbols, closures, &operand);
@@ -3686,8 +3690,8 @@ export namespace CodegenC {
             }
 
             handlerMessage = `((${value.toStr()}).${dataMember.toStr()} ? (const char*)(${value.toStr()}).${dataMember.toStr()} : "")`;
-            messageFormat = "%.*s";
-            messageArguments = `(int)(${value.toStr()}).${lengthMember.toStr()}, ${handlerMessage.toStr()}`;
+            countedData = handlerMessage.clone();
+            countedLength = `(${value.toStr()}).${lengthMember.toStr()}`;
           } else {
             handlerMessage = value.clone();
             messageArguments = value.clone();
@@ -3710,7 +3714,11 @@ export namespace CodegenC {
             location = `(__ignis_caller ? __ignis_caller : ${location.toStr()})`;
           }
 
-          line = `    fprintf(stderr, "panic at %s: ${messageFormat}\\n", ${location.toStr()}, ${messageArguments.toStr()});\n    exit(101);\n`;
+          if (countedData.length() > 0) {
+            line = `    fprintf(stderr, "panic at %s: ", ${location.toStr()});\n    fwrite(${countedData.toStr()}, 1, (size_t)${countedLength.toStr()}, stderr);\n    fputc('\\n', stderr);\n    exit(101);\n`;
+          } else {
+            line = `    fprintf(stderr, "panic at %s: ${messageFormat}\\n", ${location.toStr()}, ${messageArguments.toStr()});\n    exit(101);\n`;
+          }
         }
 
         let mut outputRef: &mut String = output;
@@ -3730,7 +3738,8 @@ export namespace CodegenC {
 
         let source: String = CodegenC::formatOperand(defStore, typeStore, symbols, closures, &node.source);
         let entry: String = CodegenC::debugTextName(node.ty);
-        let line: String = `    t${node.dest.raw()} = ${entry.toStr()}((void*)${source.toStr()});\n`;
+        let site: String = CodegenC::locationLiteral(hooks, function_.span);
+        let line: String = `    t${node.dest.raw()} = ${entry.toStr()}((void*)${source.toStr()}, ${site.toStr()});\n`;
 
         let mut outputRef: &mut String = output;
         outputRef.pushStr(line.toStr());
@@ -7210,7 +7219,7 @@ export namespace CodegenC {
         let helper: String = CodegenC::debugHelperName(typeId);
         let entry: String = CodegenC::debugTextName(typeId);
 
-        entries.pushStr(`static const char* ${entry.toStr()}(void* value) {\n    ignis_debug_begin();\n    ${helper.toStr()}(value);\n    return ignis_debug_data;\n}\n\n`.toStr());
+        entries.pushStr(`static const char* ${entry.toStr()}(void* value, const char* site) {\n    ignis_debug_begin(site);\n    ${helper.toStr()}(value);\n    return ignis_debug_data;\n}\n\n`.toStr());
       }
 
       entryIndex += 1;
@@ -7221,15 +7230,39 @@ export namespace CodegenC {
     preludeRef.pushStr("static _Thread_local char* ignis_debug_data;\n");
     preludeRef.pushStr("static _Thread_local u64 ignis_debug_length;\n");
     preludeRef.pushStr("static _Thread_local u64 ignis_debug_capacity;\n");
+    preludeRef.pushStr("static _Thread_local const char* ignis_debug_site;\n");
+    preludeRef.pushStr("static pthread_key_t ignis_debug_key;\n");
+    preludeRef.pushStr("static pthread_once_t ignis_debug_once = PTHREAD_ONCE_INIT;\n");
+    preludeRef.pushStr("\n");
+    preludeRef.pushStr("// Frees the calling thread's buffer: a thread's own exit runs it through the\n");
+    preludeRef.pushStr("// key destructor, the process exit through atexit.\n");
+    preludeRef.pushStr("static void ignis_debug_release(void* unused) {\n");
+    preludeRef.pushStr("    (void)unused;\n");
+    preludeRef.pushStr("    free(ignis_debug_data);\n");
+    preludeRef.pushStr("    ignis_debug_data = NULL;\n");
+    preludeRef.pushStr("    ignis_debug_length = 0;\n");
+    preludeRef.pushStr("    ignis_debug_capacity = 0;\n");
+    preludeRef.pushStr("}\n");
+    preludeRef.pushStr("\n");
+    preludeRef.pushStr("static void ignis_debug_release_at_exit(void) {\n");
+    preludeRef.pushStr("    ignis_debug_release(NULL);\n");
+    preludeRef.pushStr("}\n");
+    preludeRef.pushStr("\n");
+    preludeRef.pushStr("static void ignis_debug_register(void) {\n");
+    preludeRef.pushStr("    pthread_key_create(&ignis_debug_key, ignis_debug_release);\n");
+    preludeRef.pushStr("    atexit(ignis_debug_release_at_exit);\n");
+    preludeRef.pushStr("}\n");
     preludeRef.pushStr("\n");
     preludeRef.pushStr("__attribute__((unused)) static void ignis_debug_put(const char* text, u64 length) {\n");
     preludeRef.pushStr("    if (ignis_debug_length + length + 1 > ignis_debug_capacity) {\n");
     preludeRef.pushStr("        u64 capacity = ignis_debug_capacity ? ignis_debug_capacity : 64;\n");
     preludeRef.pushStr("        while (capacity < ignis_debug_length + length + 1) capacity *= 2;\n");
     preludeRef.pushStr("        char* grown = (char*)realloc(ignis_debug_data, capacity);\n");
-    preludeRef.pushStr("        if (!grown) { fprintf(stderr, \"panic: out of memory\\n\"); exit(101); }\n");
+    preludeRef.pushStr("        if (!grown) { fprintf(stderr, \"panic at %s: out of memory\\n\", ignis_debug_site ? ignis_debug_site : \"<unknown>\"); exit(101); }\n");
     preludeRef.pushStr("        ignis_debug_data = grown;\n");
     preludeRef.pushStr("        ignis_debug_capacity = capacity;\n");
+    preludeRef.pushStr("        pthread_once(&ignis_debug_once, ignis_debug_register);\n");
+    preludeRef.pushStr("        pthread_setspecific(ignis_debug_key, (void*)&ignis_debug_data);\n");
     preludeRef.pushStr("    }\n");
     preludeRef.pushStr("    if (length) memcpy(ignis_debug_data + ignis_debug_length, text, length);\n");
     preludeRef.pushStr("    ignis_debug_length += length;\n");
@@ -7240,7 +7273,8 @@ export namespace CodegenC {
     preludeRef.pushStr("    ignis_debug_put(text, strlen(text));\n");
     preludeRef.pushStr("}\n");
     preludeRef.pushStr("\n");
-    preludeRef.pushStr("__attribute__((unused)) static void ignis_debug_begin(void) {\n");
+    preludeRef.pushStr("__attribute__((unused)) static void ignis_debug_begin(const char* site) {\n");
+    preludeRef.pushStr("    ignis_debug_site = site;\n");
     preludeRef.pushStr("    ignis_debug_length = 0;\n");
     preludeRef.pushStr("    ignis_debug_put(\"\", 0);\n");
     preludeRef.pushStr("}\n");

@@ -127,7 +127,17 @@ function codegenEmit(source: str): CodegenEmission {
 function codegenEmitExposing(source: str, externalNames: &Vector<String>): CodegenEmission {
   let linkHeaders: Vector<CodegenC::LinkHeader> = Vector::new<CodegenC::LinkHeader>();
 
-  return codegenEmitWith(source, externalNames, false, &linkHeaders);
+  return codegenEmitWith(source, externalNames, false, &linkHeaders, false);
+}
+
+/// `codegenEmit` for a program that declares its own `String` record and
+/// `String::create`, which the harness treats as `std::string` so
+/// `@debugString` has the type it returns.
+function codegenEmitWithStdString(source: str): CodegenEmission {
+  let externalNames: Vector<String> = Vector::new<String>();
+  let linkHeaders: Vector<CodegenC::LinkHeader> = Vector::new<CodegenC::LinkHeader>();
+
+  return codegenEmitWith(source, &externalNames, false, &linkHeaders, true);
 }
 
 /// `codegenEmit` for a `std = false` build, which emits a freestanding unit.
@@ -135,7 +145,7 @@ function codegenEmitFreestanding(source: str): CodegenEmission {
   let externalNames: Vector<String> = Vector::new<String>();
   let linkHeaders: Vector<CodegenC::LinkHeader> = Vector::new<CodegenC::LinkHeader>();
 
-  return codegenEmitWith(source, &externalNames, true, &linkHeaders);
+  return codegenEmitWith(source, &externalNames, true, &linkHeaders, false);
 }
 
 /// `codegenEmit` with the std manifest's `[linking.*]` headers handed to the
@@ -147,7 +157,7 @@ function codegenEmitLinking(
 ): CodegenEmission {
   let externalNames: Vector<String> = Vector::new<String>();
 
-  return codegenEmitWith(source, &externalNames, freestanding, linkHeaders);
+  return codegenEmitWith(source, &externalNames, freestanding, linkHeaders, false);
 }
 
 /// The pipeline behind `codegenEmit` and its variants, with the emitter told
@@ -158,6 +168,7 @@ function codegenEmitWith(
   externalNames: &Vector<String>,
   freestanding: boolean,
   linkHeaders: &Vector<CodegenC::LinkHeader>,
+  asStdString: boolean,
 ): CodegenEmission {
   let mut sourceMap: SourceMap = SourceMap::new();
   let file: SourceFile = SourceFile::create(&mut sourceMap, "codegen_tests.ign", source);
@@ -169,6 +180,12 @@ function codegenEmitWith(
   let mut symbols: Analyzer::SymbolTable = Analyzer::SymbolTable::init();
   let mut typeStore: Analyzer::TypeStore = Analyzer::TypeStore::init();
   let mut defStore: Analyzer::DefinitionStore = Analyzer::DefinitionStore::init();
+
+  // `@debugString` needs the `String` of `std::string`; a single module can
+  // stand in for that module, so its own `String` record is the one.
+  if (asStdString) {
+    defStore.setModuleDisplayName(0, String::create("std::string"));
+  }
 
   let output: Analyzer::AnalyzerOutput = Analyzer::analyzeModule(
     &mut defStore,
@@ -2028,4 +2045,192 @@ function codegenFreestandingUnitIgnoresManifestHeaders(): void {
 
   Test::assert(!codegenContains(&emission.source, "sys/socket.h"));
   Test::assert(!codegenContains(&emission.source, "stdlib.h"));
+}
+
+/// The program text `@debugString` tests share: a stand-in `std::string`
+/// `String` plus the type a test declares after it.
+function codegenDebugProgram(declarations: str, body: str): String {
+  let mut program: String = String::create("record String {\n  data: *mut u8;\n  len: u64;\n  cap: u64;\n\n  public static create(text: str): String {\n    return String { data: @zeroed<*mut u8>(), len: 0, cap: 0 };\n  }\n}\n\n");
+
+  program.pushStr(declarations);
+  program.pushStr("\nfunction main(): i32 {\n");
+  program.pushStr(body);
+  program.pushStr("}\n");
+
+  return program;
+}
+
+/// A payload-free enum is written as the bare name of its variant.
+@test
+function codegenDebugStringWritesAPayloadFreeEnumVariant(): void {
+  let program: String = codegenDebugProgram(
+    "enum Mode {\n  OFF,\n  ON,\n}\n",
+    "  let mode: Mode = Mode::ON;\n  let text: String = @debugString<Mode>(&mode);\n\n  return text.len as i32;\n",
+  );
+  let emission: CodegenEmission = codegenEmitWithStdString(program.toStr());
+
+  Test::assert(codegenContains(&emission.source, "ignis_debug_text(\"OFF\");"));
+  Test::assert(codegenContains(&emission.source, "ignis_debug_text(\"ON\");"));
+  Test::assert(codegenContains(&emission.source, "static const char* ignis_debug_text_t"));
+}
+
+/// A generic record instance is written under its source name with the
+/// fields of that instance.
+@test
+function codegenDebugStringWritesAGenericRecordInstance(): void {
+  let program: String = codegenDebugProgram(
+    "record Pair<A, B> {\n  first: A;\n  second: B;\n}\n",
+    "  let pair: Pair<i32, boolean> = Pair<i32, boolean> { first: 4, second: true };\n  let text: String = @debugString<Pair<i32, boolean>>(&pair);\n\n  return text.len as i32;\n",
+  );
+  let emission: CodegenEmission = codegenEmitWithStdString(program.toStr());
+
+  Test::assert(codegenContains(&emission.source, "ignis_debug_text(\"Pair { \");"));
+  Test::assert(codegenContains(&emission.source, "ignis_debug_text(\"first: \");"));
+  Test::assert(codegenContains(&emission.source, "ignis_debug_text(\"second: \");"));
+  Test::assert(codegenContains(&emission.source, "ignis_debug_signed((i64)*(i32*)value);"));
+  Test::assert(codegenContains(&emission.source, "ignis_debug_text(*(boolean*)value ? \"true\" : \"false\");"));
+}
+
+/// A record's `String` field is written as the quoted bytes it counts, not as
+/// the record `String` is.
+@test
+function codegenDebugStringWritesAStringFieldAsQuotedBytes(): void {
+  let program: String = codegenDebugProgram(
+    "record Labeled {\n  label: String;\n}\n",
+    "  let item: Labeled = Labeled { label: String::create(\"x\") };\n  let text: String = @debugString<Labeled>(&item);\n\n  return text.len as i32;\n",
+  );
+  let emission: CodegenEmission = codegenEmitWithStdString(program.toStr());
+
+  Test::assert(codegenContains(&emission.source, "ignis_debug_text(\"Labeled { \");"));
+  Test::assert(codegenContains(&emission.source, "ignis_debug_text(\"label: \");"));
+  Test::assert(codegenContains(&emission.source, "ignis_debug_quoted((const char*)typed->"));
+}
+
+/// The debug text entry takes the location of the function that asked for it,
+/// so an out-of-memory panic can name where it happened, and the per-thread
+/// buffer is freed when its thread (or the process) ends.
+@test
+function codegenDebugTextReportsItsLocationAndFreesItsBuffer(): void {
+  let program: String = codegenDebugProgram(
+    "enum Mode {\n  OFF,\n}\n",
+    "  let mode: Mode = Mode::OFF;\n  let text: String = @debugString<Mode>(&mode);\n\n  return text.len as i32;\n",
+  );
+  let emission: CodegenEmission = codegenEmitWithStdString(program.toStr());
+
+  Test::assert(codegenContains(&emission.source, "(void* value, const char* site) {\n    ignis_debug_begin(site);"));
+  Test::assert(codegenContains(&emission.source, "((void*)"));
+  Test::assert(codegenContains(&emission.source, ", \"codegen_tests.ign:"));
+  Test::assert(codegenContains(&emission.source, "fprintf(stderr, \"panic at %s: out of memory\\n\", ignis_debug_site"));
+  Test::assert(!codegenContains(&emission.source, "\"panic: out of memory"));
+  Test::assert(codegenContains(&emission.source, "pthread_key_create(&ignis_debug_key, ignis_debug_release);"));
+  Test::assert(codegenContains(&emission.source, "atexit(ignis_debug_release_at_exit);"));
+  Test::assert(codegenContains(&emission.source, "free(ignis_debug_data);"));
+}
+
+/// The statement lines of `source` that call `callee`, which is a mangled name
+/// followed by `(`. Prototypes and definitions start in the first column, so
+/// only the indented lines are calls.
+function codegenCallLines(source: &String, callee: &String): Vector<String> {
+  let mut calls: Vector<String> = Vector::new<String>();
+  let lines: Vector<String> = source.lines();
+  let mut index: u64 = 0;
+
+  while (index < lines.length()) {
+    if (let Option::SOME(line) = lines.get(index)) {
+      if (line.startsWith("    ") && line.contains(callee)) {
+        calls.push(line.clone());
+      }
+    }
+
+    index += 1;
+  }
+
+  return calls;
+}
+
+/// Asserts that `source` calls the method of `emission` written as `method`
+/// at least once outside its definition, and that every such call ends with
+/// `NULL` as the hidden caller.
+function codegenAssertGeneratedCallsPassNull(emission: &mut CodegenEmission, method: str): void {
+  let Option::SOME(name) = codegenMangledMethodStartingWith(emission, method) else {
+    Test::fail();
+    return;
+  };
+
+  let callee: String = `${name.toStr()}(`;
+  let calls: Vector<String> = codegenCallLines(&emission.source, &callee);
+
+  Test::assert(calls.length() > 0);
+
+  let mut index: u64 = 0;
+
+  while (index < calls.length()) {
+    if (let Option::SOME(call) = calls.get(index)) {
+      Test::assert(call.endsWith(", NULL);"));
+    }
+
+    index += 1;
+  }
+}
+
+/// The drop a scope end runs on a value whose `drop` is `@trackCaller` passes
+/// `NULL` for the caller.
+@test
+function codegenDropGlueCallPassesNullForTheCaller(): void {
+  let mut emission: CodegenEmission = codegenEmit(
+    "@implements(Drop)\nrecord Guard {\n  public id: i32;\n\n  @trackCaller\n  public drop(&mut self): void {\n    return;\n  }\n}\n\nfunction main(): i32 {\n  let guard: Guard = Guard { id: 1 };\n\n  return guard.id;\n}\n",
+  );
+
+  codegenAssertGeneratedCallsPassNull(&mut emission, "drop");
+}
+
+/// `@eq` on a record whose `equals` is `@trackCaller` calls it with `NULL`.
+@test
+function codegenEqMethodCallPassesNullForTheCaller(): void {
+  let mut emission: CodegenEmission = codegenEmit(
+    "@implements(Eq)\nrecord Key {\n  public id: i32;\n\n  @trackCaller\n  public equals(&self, other: &Key): boolean {\n    return self.id == other.id;\n  }\n}\n\nfunction main(): i32 {\n  let first: Key = Key { id: 1 };\n  let second: Key = Key { id: 2 };\n\n  if (@eq<Key>(&first, &second)) {\n    return 1;\n  }\n\n  return 0;\n}\n",
+  );
+
+  codegenAssertGeneratedCallsPassNull(&mut emission, "equals");
+}
+
+/// `@hash` on a record whose `hash` is `@trackCaller` calls it with `NULL`.
+@test
+function codegenHashMethodCallPassesNullForTheCaller(): void {
+  let mut emission: CodegenEmission = codegenEmit(
+    "record Hasher {\n  public state: u64;\n}\n\n@implements(Hash)\nrecord Key {\n  public id: i32;\n\n  @trackCaller\n  public hash(&self, hasher: &mut Hasher): void {\n    hasher.state = self.id as u64;\n  }\n}\n\nfunction main(): i32 {\n  let key: Key = Key { id: 1 };\n  let mut hasher: Hasher = Hasher { state: 0 };\n\n  @hash<Key>(&key, &mut hasher);\n\n  return hasher.state as i32;\n}\n",
+  );
+
+  codegenAssertGeneratedCallsPassNull(&mut emission, "hash");
+}
+
+/// The C `main` wrapper calls a `@trackCaller` entry function with `NULL`,
+/// with and without `argc` and `argv`.
+@test
+function codegenEntryWrapperPassesNullForTheCaller(): void {
+  let plain: CodegenEmission = codegenEmit("@trackCaller\nfunction main(): i32 {\n  return 0;\n}\n");
+
+  Test::assert(codegenContains(&plain.source, "(NULL)"));
+
+  let withArguments: CodegenEmission = codegenEmit(
+    "@trackCaller\nfunction main(argc: i32, argv: *str): i32 {\n  return argc;\n}\n",
+  );
+
+  Test::assert(codegenContains(&withArguments.source, "(i32)argc, (const char**)argv, NULL)"));
+}
+
+/// A `String` panic message is written by its byte count with `fwrite`, so a
+/// NUL byte inside it does not cut the report short.
+@test
+function codegenPanicWithAStringMessageWritesItsCountedBytes(): void {
+  let program: String = codegenDebugProgram(
+    "",
+    "  let message: String = String::create(\"x\");\n\n  @panic(message);\n",
+  );
+  let emission: CodegenEmission = codegenEmitWithStdString(program.toStr());
+
+  Test::assert(codegenContains(&emission.source, "fprintf(stderr, \"panic at %s: \", \"codegen_tests.ign:"));
+  Test::assert(codegenContains(&emission.source, ", 1, (size_t)(t"));
+  Test::assert(codegenContains(&emission.source, "fputc('\\n', stderr);"));
+  Test::assert(!codegenContains(&emission.source, "%.*s"));
 }

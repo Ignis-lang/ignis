@@ -566,6 +566,9 @@ instruction as unsupported. The call lowers to `String::create` over the text, w
 backend writes into a per-thread buffer through one helper per type
 (`ignis/codegen/mod.ign`, `Lir::Instr::DebugText`). The QBE backend writes the same text through the
 same per-type helpers, emitted as IL with a per-thread buffer (`ignis/codegen/qbe/mod.ign`).
+Each thread's buffer is freed when that thread ends (the main thread's at process exit), on both
+backends, and a failed allocation for it panics as `panic at <file>:<line>:<column>: out of memory`,
+naming the function that asked for the text.
 
 ---
 
