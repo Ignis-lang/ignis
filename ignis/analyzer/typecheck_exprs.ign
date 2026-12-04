@@ -12508,7 +12508,53 @@ export namespace Analyzer {
         boundIndex += 1;
       }
 
-      Analyzer::Typecheck::checkStmt(stateRef, defStore, typeStore, symbols, module, resolvedBodies, lambda.body);
+      // An expression body parses as a block whose tail is the value. Checked as an ordinary
+      // statement the tail would get no expectation, so an unsuffixed literal would default to
+      // `i32` instead of the declared return type, as a `return` in a block body already does.
+      let mut bodyChecked: boolean = false;
+      if (let Option::SOME(bodyNode) = module.statements.get(lambda.body)) {
+        if (let Ast::Statement::Node::Block(bodyBlock) = bodyNode) {
+          if (let Option::SOME(_) = bodyBlock.tail) {
+            // A void closure may end in any value, which is discarded: it gets no expectation
+            // and no check, so only a value-returning closure is held to its tail.
+            let mut voidTypeRef: &mut Analyzer::TypeStore = typeStore;
+            let voidType: Analyzer::TypeId = voidTypeRef.intern(Analyzer::Type::VOID);
+            let resolvedReturn: Analyzer::Typecheck::AliasResolutionResult = Analyzer::Typecheck::resolveAliasChainChecked(defStore, typeStore, returnType);
+            let returnsValue: boolean = resolvedReturn.typeId.raw() != voidType.raw();
+
+            let mut tailExpected: Option<Analyzer::TypeId> = Option::NONE;
+            if (returnsValue) {
+              tailExpected = Option::SOME(returnType);
+            }
+
+            let bodyType: Option<Analyzer::TypeId> = Analyzer::Typecheck::checkBlockBody(
+              stateRef,
+              defStore,
+              typeStore,
+              symbols,
+              module,
+              resolvedBodies,
+              &bodyBlock.statements,
+              bodyBlock.tail,
+              tailExpected,
+            );
+            bodyChecked = true;
+
+            if (returnsValue) {
+              if (let Option::SOME(actualType) = bodyType) {
+                if (!Analyzer::Typecheck::valueSatisfiesType(stateRef, defStore, typeStore, lambda.span, returnType, actualType)) {
+                  Analyzer::Typecheck::emitTypeMismatch(stateRef, defStore, typeStore, symbols, lambda.span, returnType, actualType);
+                }
+              }
+            }
+          }
+        }
+      }
+
+      if (!bodyChecked) {
+        Analyzer::Typecheck::checkStmt(stateRef, defStore, typeStore, symbols, module, resolvedBodies, lambda.body);
+      }
+
       Analyzer::Typecheck::popScope(stateRef);
 
       stateRef.currentReturnType = enclosingReturnType;

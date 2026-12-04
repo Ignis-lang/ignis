@@ -1,0 +1,88 @@
+// Unsuffixed literals in a closure body (expression or `return`) adopt the closure's
+// declared return type, whether the type is direct, an alias, a parameter or a field.
+
+type Thunk = () -> u64;
+type SignedThunk = () -> i64;
+
+record Holder {
+  public run: Thunk;
+}
+
+function callThunk(thunk: () -> u64): u64 {
+  return thunk();
+}
+
+function callSigned(thunk: SignedThunk): i64 {
+  return thunk();
+}
+
+function main(): i32 {
+  let aliased: Thunk = (): u64 -> 7;
+  let direct = (): u64 -> 8;
+  let negative: SignedThunk = (): i64 -> -9;
+  let small = (): u8 -> 200;
+  let single = (): f32 -> 1.5;
+  let double = (): f64 -> 2.5;
+  let widened = (): u64 -> 5000000000;
+
+  let blockAliased: Thunk = (): u64 -> {
+    return 11;
+  };
+  let blockSmall = (): u8 -> {
+    return 250;
+  };
+  let blockFloat = (): f32 -> {
+    return 3.25;
+  };
+  let blockSigned: SignedThunk = (): i64 -> {
+    return -12;
+  };
+
+  let holder: Holder = Holder { run: (): u64 -> 13 };
+  let viaParameter: u64 = callThunk((): u64 -> 14);
+  let viaAliasParameter: i64 = callSigned((): i64 -> 15);
+  let viaBlockParameter: u64 = callThunk((): u64 -> {
+    return 16;
+  });
+
+  if (aliased() != 7) {
+    return 1;
+  }
+  if (direct() != 8) {
+    return 2;
+  }
+  if (negative() != -9) {
+    return 3;
+  }
+  if (small() != 200) {
+    return 4;
+  }
+  if (single() != 1.5) {
+    return 5;
+  }
+  if (double() != 2.5) {
+    return 6;
+  }
+  if (widened() != 5000000000) {
+    return 7;
+  }
+  if (blockAliased() != 11) {
+    return 8;
+  }
+  if (blockSmall() != 250) {
+    return 9;
+  }
+  if (blockFloat() != 3.25) {
+    return 10;
+  }
+  if (blockSigned() != -12) {
+    return 11;
+  }
+  if (holder.run() != 13) {
+    return 12;
+  }
+  if (viaParameter != 14 || viaAliasParameter != 15 || viaBlockParameter != 16) {
+    return 13;
+  }
+  return 0;
+}
