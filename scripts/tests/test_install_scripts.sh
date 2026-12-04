@@ -590,4 +590,12 @@ fish_uninstall --prefix "$PREFIX_B"
 check "fish legacy block of the uninstalled prefix is removed" sh -c "! grep -qF 'ignis' '$FISH_LEGACY'"
 check "fish legacy removal keeps other profile lines" grep -qxF 'set -gx EDITOR vim' "$FISH_LEGACY"
 
+# --- the installer removes its own temporary directory ---------------------
+LEAK_TMP="$SANDBOX/leak-tmp"
+mkdir -p "$LEAK_TMP"
+TMPDIR="$LEAK_TMP" run_install
+check "install leaves no temporary directory behind" test -z "$(ls -A "$LEAK_TMP")"
+TMPDIR="$LEAK_TMP" run_install --dry-run
+check "dry-run install leaves no temporary directory behind" test -z "$(ls -A "$LEAK_TMP")"
+
 exit "$FAILED"

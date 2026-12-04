@@ -872,9 +872,11 @@ main() {
 
   check_existing_installation
 
-  local tmp_dir
-  tmp_dir="$(mktemp -d)"
-  trap 'if [[ -n "${tmp_dir:-}" ]]; then rm -rf "$tmp_dir"; fi' EXIT
+  # Global on purpose: the EXIT trap runs after main has returned, when a
+  # local would already be gone and the directory would leak.
+  INSTALL_TMP_DIR="$(mktemp -d)"
+  trap 'if [[ -n "${INSTALL_TMP_DIR:-}" ]]; then rm -rf "$INSTALL_TMP_DIR"; fi' EXIT
+  local tmp_dir="$INSTALL_TMP_DIR"
 
   if [[ -n "${IGNIS_INSTALL_PACKAGE_DIR:-}" ]]; then
     info "Using package directory $IGNIS_INSTALL_PACKAGE_DIR"
