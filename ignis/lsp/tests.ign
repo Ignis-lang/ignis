@@ -22,6 +22,8 @@ import
   analyzeDiscovered,
   analyzeDocumentsCached,
   analyzeForDiagnostics,
+  hasHirErrorNodesFrom,
+  monoLeftoverNote,
 from "./analysis";
 import DocumentStore from "./documents";
 import
@@ -38,7 +40,10 @@ import
 from "./protocol";
 import LspServer, LspStep, publishDiagnosticsParams from "./server";
 import filePathFromUri, uriFromFilePath from "./uri";
-import SourceMap from "@compiler::diagnostics";
+import Analyzer from "@compiler::analyzer";
+import Hir from "@compiler::hir";
+import SourceMap, SourceSpan from "@compiler::diagnostics";
+import Lowering from "../analyzer/lowering";
 
 /// A server whose replies land in a pipe the test reads back.
 record LspTestHarness {
@@ -1164,6 +1169,65 @@ function lspSkipsOwnershipCheckWhenAnalysisFails(): void {
 
   Test::assertEq<u64>(lspTestDiagnosticsWithCode(&files, "O0001").length(), 0);
   Test::assertEq<u64>(lspTestDiagnosticsWithCode(&files, "A0045").length(), 1);
+}
+
+/// The gate that stops the later passes looks at the nodes of the module just
+/// lowered only: an error node an earlier module left is that module's.
+@test
+function lspHirErrorGateLooksAtTheNodesFromTheModuleStart(): void {
+  let mut hir: Hir::HirStore = Hir::HirStore::init();
+  let mut typeStore: Analyzer::TypeStore = Analyzer::TypeStore::init();
+
+  Test::assertEq<boolean>(hasHirErrorNodesFrom(&hir, 0), false);
+
+  Lowering::errorNode(&mut hir, &mut typeStore, SourceSpan::detached(0, 0));
+
+  Test::assertEq<boolean>(hasHirErrorNodesFrom(&hir, 0), true);
+  Test::assertEq<boolean>(hasHirErrorNodesFrom(&hir, 1), false);
+}
+
+/// When monomorphization leaves generic types the ownership check is skipped,
+/// and the editor log says so with the count.
+@test
+function lspNamesTheSkippedOwnershipCheckWhenGenericsRemain(): void {
+  Test::assertEq<str>(
+    monoLeftoverNote(3).toStr(),
+    "[ignis-lsp] monomorphization left 3 generic types: the ownership and borrow check was skipped",
+  );
+}
+
+/// A later-pass diagnostic of an imported module lands on that module's file:
+/// the only diagnostic of the project is the one on the helper.
+@test
+function lspPlacesLaterPassDiagnosticsOfAnImportedModuleOnItsFile(): void {
+  let source: Path::PathBuf = lspTestProject("latermodules");
+  let helper: Path::PathBuf = lspTestWrite(
+    &source,
+    "helper.ign",
+    "extern LibC {\n  function qsort(base: *mut u8, count: u64, size: u64, compare: (*u8, *u8) -> i32): void;\n}\n\nexport function sortWith(direction: i32): i32 {\n  let mut values: i32[2] = [2, 1];\n\n  LibC::qsort((&mut values[0]) as *mut u8, 2, 4, (left: *u8, right: *u8): i32 -> direction * (*(left as *i32) - *(right as *i32)));\n\n  return values[0];\n}\n",
+  );
+  let main: Path::PathBuf = lspTestWrite(
+    &source,
+    "main.ign",
+    "import sortWith from \"./helper\";\n\nfunction main(): i32 {\n  return sortWith(1);\n}\n",
+  );
+  let sources: SourceOverrides = SourceOverrides::none();
+  let key: String = analysisKeyOf(&main);
+  let stdPath: Option<String> = lspTestStdPath();
+
+  let files: Vector<FileDiagnostics> = analyzeForDiagnostics(&main, &key, &stdPath, &sources);
+  let helperText: String = helper.toString();
+  let onHelper: Vector<LspDiagnostic> = lspTestDiagnosticsOf(&files, &helperText);
+
+  Test::assertEq<u64>(onHelper.length(), 1);
+  Test::assertEq<u64>(lspTestDiagnosticsWithCode(&files, "A0264").length(), 1);
+
+  let Option::SOME(capture) = onHelper.get(0) else {
+    Test::fail();
+    return;
+  };
+
+  Test::assertEq<str>(capture.code.toStr(), "A0264");
 }
 
 @test

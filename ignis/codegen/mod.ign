@@ -3691,7 +3691,8 @@ export namespace CodegenC {
 
             handlerMessage = `((${value.toStr()}).${dataMember.toStr()} ? (const char*)(${value.toStr()}).${dataMember.toStr()} : "")`;
             countedData = handlerMessage.clone();
-            countedLength = `(${value.toStr()}).${lengthMember.toStr()}`;
+            // A `String` with no data counts no bytes, whatever its length says.
+            countedLength = `((${value.toStr()}).${dataMember.toStr()} ? (${value.toStr()}).${lengthMember.toStr()} : 0)`;
           } else {
             handlerMessage = value.clone();
             messageArguments = value.clone();
@@ -7232,6 +7233,7 @@ export namespace CodegenC {
     preludeRef.pushStr("static _Thread_local u64 ignis_debug_capacity;\n");
     preludeRef.pushStr("static _Thread_local const char* ignis_debug_site;\n");
     preludeRef.pushStr("static pthread_key_t ignis_debug_key;\n");
+    preludeRef.pushStr("static int ignis_debug_key_ready;\n");
     preludeRef.pushStr("static pthread_once_t ignis_debug_once = PTHREAD_ONCE_INIT;\n");
     preludeRef.pushStr("\n");
     preludeRef.pushStr("// Frees the calling thread's buffer: a thread's own exit runs it through the\n");
@@ -7249,7 +7251,7 @@ export namespace CodegenC {
     preludeRef.pushStr("}\n");
     preludeRef.pushStr("\n");
     preludeRef.pushStr("static void ignis_debug_register(void) {\n");
-    preludeRef.pushStr("    pthread_key_create(&ignis_debug_key, ignis_debug_release);\n");
+    preludeRef.pushStr("    if (pthread_key_create(&ignis_debug_key, ignis_debug_release) == 0) ignis_debug_key_ready = 1;\n");
     preludeRef.pushStr("    atexit(ignis_debug_release_at_exit);\n");
     preludeRef.pushStr("}\n");
     preludeRef.pushStr("\n");
@@ -7262,7 +7264,7 @@ export namespace CodegenC {
     preludeRef.pushStr("        ignis_debug_data = grown;\n");
     preludeRef.pushStr("        ignis_debug_capacity = capacity;\n");
     preludeRef.pushStr("        pthread_once(&ignis_debug_once, ignis_debug_register);\n");
-    preludeRef.pushStr("        pthread_setspecific(ignis_debug_key, (void*)&ignis_debug_data);\n");
+    preludeRef.pushStr("        if (ignis_debug_key_ready) pthread_setspecific(ignis_debug_key, (void*)&ignis_debug_data);\n");
     preludeRef.pushStr("    }\n");
     preludeRef.pushStr("    if (length) memcpy(ignis_debug_data + ignis_debug_length, text, length);\n");
     preludeRef.pushStr("    ignis_debug_length += length;\n");

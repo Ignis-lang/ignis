@@ -8,7 +8,9 @@ SCRIPTS_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 INSTALL="$SCRIPTS_DIR/install.sh"
 UNINSTALL="$SCRIPTS_DIR/uninstall.sh"
 
-SANDBOX="$(mktemp -d)"
+# Canonical, so the paths the tests expect are the ones the installer resolves
+# when TMPDIR sits behind a symlink.
+SANDBOX="$(cd -P -- "$(mktemp -d)" && pwd -P)"
 trap 'rm -rf "$SANDBOX"' EXIT
 
 export HOME="$SANDBOX/home"
@@ -562,5 +564,30 @@ check "dry-run foreign-owned: prints the manual lines" grep -qF 'Add these lines
 reset
 run_install --prefix "$PREFIX_A" --dry-run
 check "dry-run of a writable profile still says 'write to'" grep -qF "write to $IGNIS_PROFILE_FILE" "$SANDBOX/out.txt"
+
+# A block the previous installer wrote for fish: unprefixed markers around fish
+# syntax, attributed to its prefix through the `set -gx IGNIS_STD_PATH` line.
+FISH_LEGACY="$SANDBOX/legacy.fish"
+fish_install() { SHELL=/usr/bin/fish IGNIS_PROFILE_FILE="$FISH_LEGACY" bash "$INSTALL" "$@" </dev/null >"$SANDBOX/out.txt" 2>&1; }
+fish_uninstall() { SHELL=/usr/bin/fish IGNIS_PROFILE_FILE="$FISH_LEGACY" bash "$UNINSTALL" "$@" --force </dev/null >"$SANDBOX/out.txt" 2>&1; }
+fish_legacy_block() { # fish_legacy_block <prefix>
+  printf '# >>> ignis >>>\nset -gx IGNIS_STD_PATH "%s/share/ignis/std"\nfish_add_path "%s/bin"\n# <<< ignis <<<\n' "$1" "$1"
+}
+printf 'set -gx EDITOR vim\n' > "$FISH_LEGACY"
+fish_legacy_block "$PREFIX_B" >> "$FISH_LEGACY"
+fish_install --prefix "$PREFIX_A"
+check "fish legacy block of another prefix: install warns with its prefix" grep -qF "ignis block for prefix $PREFIX_B" "$SANDBOX/out.txt"
+check "fish legacy block of another prefix survives an install" grep -qF "$PREFIX_B/share/ignis/std" "$FISH_LEGACY"
+fish_uninstall --prefix "$PREFIX_A"
+check "fish legacy block of another prefix survives an uninstall" grep -qF "$PREFIX_B/share/ignis/std" "$FISH_LEGACY"
+check "fish legacy block: other profile lines kept" grep -qxF 'set -gx EDITOR vim' "$FISH_LEGACY"
+fish_install --prefix "$PREFIX_B"
+check "fish legacy block is replaced by its own prefix's install" test "$(grep -c '^# >>> ignis >>>$' "$FISH_LEGACY")" = 0
+check "fish install leaves one block for its prefix" test "$(grep -c '^# >>> ignis ' "$FISH_LEGACY")" = 1
+printf 'set -gx EDITOR vim\n' > "$FISH_LEGACY"
+fish_legacy_block "$PREFIX_B" >> "$FISH_LEGACY"
+fish_uninstall --prefix "$PREFIX_B"
+check "fish legacy block of the uninstalled prefix is removed" sh -c "! grep -qF 'ignis' '$FISH_LEGACY'"
+check "fish legacy removal keeps other profile lines" grep -qxF 'set -gx EDITOR vim' "$FISH_LEGACY"
 
 exit "$FAILED"

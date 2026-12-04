@@ -7567,8 +7567,21 @@ export namespace CodegenQbe {
         emitter.out.pushStr(`    ${wideLength.toStr()} =l loadl ${lengthField.toStr()}\n`.toStr());
 
         format = String::create("panic at %s: ");
+
+        // A `String` with no data counts no bytes, whatever its length says.
+        let bounded: String = CodegenQbe::freshTemp(emitter);
+        let counted: String = CodegenQbe::freshLabel(emitter);
+        let boundedDone: String = CodegenQbe::freshLabel(emitter);
+
+        emitter.out.pushStr(`    ${bounded.toStr()} =l copy 0\n`.toStr());
+        emitter.out.pushStr(`    jnz ${data.toStr()}, ${counted.toStr()}, ${boundedDone.toStr()}\n`.toStr());
+        emitter.out.pushStr(`${counted.toStr()}\n`.toStr());
+        emitter.out.pushStr(`    ${bounded.toStr()} =l copy ${wideLength.toStr()}\n`.toStr());
+        emitter.out.pushStr(`    jmp ${boundedDone.toStr()}\n`.toStr());
+        emitter.out.pushStr(`${boundedDone.toStr()}\n`.toStr());
+
         countedData = data.clone();
-        countedLength = wideLength.clone();
+        countedLength = bounded.clone();
       } else {
         arguments = `, l ${value.toStr()}`;
       }
@@ -8061,6 +8074,7 @@ export namespace CodegenQbe {
     }
 
     let oom: String = CodegenQbe::qbeInternText(emitter, "panic at %s: out of memory\n");
+    let unknownSite: String = CodegenQbe::qbeInternText(emitter, "<unknown>");
     let empty: String = CodegenQbe::qbeInternText(emitter, "");
     let dotZero: String = CodegenQbe::qbeInternText(emitter, ".0");
     let fmtSigned: String = CodegenQbe::qbeInternText(emitter, "%lld");
@@ -8080,6 +8094,7 @@ export namespace CodegenQbe {
     emitter.out.pushStr("thread data $ignis_debug_capacity = align 8 { l 0 }\n");
     emitter.out.pushStr("thread data $ignis_debug_site = align 8 { l 0 }\n");
     emitter.out.pushStr("data $ignis_debug_key = align 8 { l 0 }\n");
+    emitter.out.pushStr("data $ignis_debug_key_ready = align 4 { w 0 }\n");
     emitter.out.pushStr("data $ignis_debug_once = align 8 { l 0 }\n");
     emitter.out.pushStr("\n");
     emitter.out.pushStr("function $ignis_debug_release(l %unused) {\n");
@@ -8103,7 +8118,12 @@ export namespace CodegenQbe {
     emitter.out.pushStr("\n");
     emitter.out.pushStr("function $ignis_debug_register() {\n");
     emitter.out.pushStr("@start\n");
-    emitter.out.pushStr("    call $pthread_key_create(l $ignis_debug_key, l $ignis_debug_release)\n");
+    emitter.out.pushStr("    %created =w call $pthread_key_create(l $ignis_debug_key, l $ignis_debug_release)\n");
+    emitter.out.pushStr("    jnz %created, @ready, @registered\n");
+    emitter.out.pushStr("@registered\n");
+    emitter.out.pushStr("    storew 1, $ignis_debug_key_ready\n");
+    emitter.out.pushStr("    jmp @ready\n");
+    emitter.out.pushStr("@ready\n");
     emitter.out.pushStr("    call $atexit(l $ignis_debug_release_at_exit)\n");
     emitter.out.pushStr("    ret\n");
     emitter.out.pushStr("}\n");
@@ -8137,6 +8157,11 @@ export namespace CodegenQbe {
     emitter.out.pushStr("@failed\n");
     emitter.out.pushStr("    %siteSlot =l copy thread $ignis_debug_site\n");
     emitter.out.pushStr("    %site =l loadl %siteSlot\n");
+    emitter.out.pushStr("    jnz %site, @report, @unknownSite\n");
+    emitter.out.pushStr("@unknownSite\n");
+    emitter.out.pushStr(`    %site =l copy ${unknownSite.toStr()}\n`.toStr());
+    emitter.out.pushStr("    jmp @report\n");
+    emitter.out.pushStr("@report\n");
     emitter.out.pushStr(`    call $dprintf(w 2, l ${oom.toStr()}, ..., l %site)\n`.toStr());
     emitter.out.pushStr("    call $exit(w 101)\n");
     emitter.out.pushStr("    hlt\n");
@@ -8144,6 +8169,9 @@ export namespace CodegenQbe {
     emitter.out.pushStr("    storel %grown, %dataSlot\n");
     emitter.out.pushStr("    storel %capacity, %capacitySlot\n");
     emitter.out.pushStr("    call $pthread_once(l $ignis_debug_once, l $ignis_debug_register)\n");
+    emitter.out.pushStr("    %keyReady =w loadw $ignis_debug_key_ready\n");
+    emitter.out.pushStr("    jnz %keyReady, @register, @write\n");
+    emitter.out.pushStr("@register\n");
     emitter.out.pushStr("    %key =w loadw $ignis_debug_key\n");
     emitter.out.pushStr("    call $pthread_setspecific(w %key, l %dataSlot)\n");
     emitter.out.pushStr("    jmp @write\n");

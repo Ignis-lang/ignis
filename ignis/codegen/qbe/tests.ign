@@ -63,6 +63,16 @@ function qbeEmit(source: str): QbeEmission {
 }
 
 function qbeEmitWithHarnessRoot(source: str, rootName: str): QbeEmission {
+  return qbeEmitWith(source, rootName, false);
+}
+
+/// `qbeEmit` for a source whose own `String` record stands in for
+/// `std::string::String`, which `@debugString` and `@panic(String)` need.
+function qbeEmitWithStdString(source: str): QbeEmission {
+  return qbeEmitWith(source, "", true);
+}
+
+function qbeEmitWith(source: str, rootName: str, asStdString: boolean): QbeEmission {
   let mut sourceMap: SourceMap = SourceMap::new();
   let file: SourceFile = SourceFile::create(&mut sourceMap, "qbe_tests.ign", source);
   let parsed: ParseOutput = Parser::parseFile(&file);
@@ -73,6 +83,10 @@ function qbeEmitWithHarnessRoot(source: str, rootName: str): QbeEmission {
   let mut symbols: Analyzer::SymbolTable = Analyzer::SymbolTable::init();
   let mut typeStore: Analyzer::TypeStore = Analyzer::TypeStore::init();
   let mut defStore: Analyzer::DefinitionStore = Analyzer::DefinitionStore::init();
+
+  if (asStdString) {
+    defStore.setModuleDisplayName(0, String::create("std::string"));
+  }
 
   let output: Analyzer::AnalyzerOutput = Analyzer::analyzeModule(
     &mut defStore,
@@ -1022,4 +1036,54 @@ function qbeAddressesSliceFields(): void {
   let emission: QbeEmission = qbeEmit(source);
   Test::assert(emission.error.isNone());
   qbeRunExpected(source, 0);
+}
+
+/// The program of the debug-text and panic tests below: a stand-in `String`
+/// and a `main` with `body`.
+function qbeStdStringProgram(declarations: str, body: str): String {
+  let mut program: String = String::create("record String {\n  data: *mut u8;\n  len: u64;\n  cap: u64;\n\n  public static create(text: str): String {\n    return String { data: @zeroed<*mut u8>(), len: 0, cap: 0 };\n  }\n}\n\n");
+
+  program.pushStr(declarations);
+  program.pushStr("\nfunction main(): i32 {\n");
+  program.pushStr(body);
+  program.pushStr("}\n");
+
+  return program;
+}
+
+/// The debug text buffer's registration checks `pthread_key_create` and the
+/// per-thread slot is only set when it succeeded; the out-of-memory report
+/// names `<unknown>` when no site was recorded, as the C backend does.
+@test
+function qbeDebugTextChecksItsKeyAndNamesAnUnknownSite(): void {
+  let program: String = qbeStdStringProgram(
+    "enum Mode {\n  OFF,\n}\n",
+    "  let mode: Mode = Mode::OFF;\n  let text: String = @debugString<Mode>(&mode);\n\n  return text.len as i32;\n",
+  );
+  let emission: QbeEmission = qbeEmitWithStdString(program.toStr());
+
+  Test::assert(emission.error.isNone());
+  Test::assert(qbeContains(&emission.source, "data $ignis_debug_key_ready = align 4 { w 0 }"));
+  Test::assert(qbeContains(&emission.source, "%created =w call $pthread_key_create(l $ignis_debug_key, l $ignis_debug_release)"));
+  Test::assert(qbeContains(&emission.source, "jnz %created, @ready, @registered"));
+  Test::assert(qbeContains(&emission.source, "storew 1, $ignis_debug_key_ready"));
+  Test::assert(qbeContains(&emission.source, "%keyReady =w loadw $ignis_debug_key_ready"));
+  Test::assert(qbeContains(&emission.source, "jnz %keyReady, @register, @write"));
+  Test::assert(qbeContains(&emission.source, "jnz %site, @report, @unknownSite"));
+  Test::assert(qbeContains(&emission.source, "<unknown>"));
+}
+
+/// A `String` panic message with no data is written as zero bytes, whatever
+/// its length says, as the C backend does.
+@test
+function qbePanicWithAStringMessageBoundsItsLengthByItsData(): void {
+  let program: String = qbeStdStringProgram(
+    "",
+    "  let message: String = String::create(\"x\");\n\n  @panic(message);\n",
+  );
+  let emission: QbeEmission = qbeEmitWithStdString(program.toStr());
+
+  Test::assert(emission.error.isNone());
+  Test::assert(qbeContains(&emission.source, "=l copy 0\n    jnz "));
+  Test::assert(qbeContains(&emission.source, "call $write(w 2, l %v"));
 }

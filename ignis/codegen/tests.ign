@@ -2122,7 +2122,9 @@ function codegenDebugTextReportsItsLocationAndFreesItsBuffer(): void {
   Test::assert(codegenContains(&emission.source, ", \"codegen_tests.ign:"));
   Test::assert(codegenContains(&emission.source, "fprintf(stderr, \"panic at %s: out of memory\\n\", ignis_debug_site"));
   Test::assert(!codegenContains(&emission.source, "\"panic: out of memory"));
-  Test::assert(codegenContains(&emission.source, "pthread_key_create(&ignis_debug_key, ignis_debug_release);"));
+  Test::assert(codegenContains(&emission.source, "if (pthread_key_create(&ignis_debug_key, ignis_debug_release) == 0) ignis_debug_key_ready = 1;"));
+  Test::assert(codegenContains(&emission.source, "if (ignis_debug_key_ready) pthread_setspecific(ignis_debug_key, (void*)&ignis_debug_data);"));
+  Test::assert(!codegenContains(&emission.source, "    pthread_setspecific(ignis_debug_key, (void*)&ignis_debug_data);"));
   Test::assert(codegenContains(&emission.source, "atexit(ignis_debug_release_at_exit);"));
   Test::assert(codegenContains(&emission.source, "free(ignis_debug_data);"));
 }
@@ -2230,7 +2232,8 @@ function codegenPanicWithAStringMessageWritesItsCountedBytes(): void {
   let emission: CodegenEmission = codegenEmitWithStdString(program.toStr());
 
   Test::assert(codegenContains(&emission.source, "fprintf(stderr, \"panic at %s: \", \"codegen_tests.ign:"));
-  Test::assert(codegenContains(&emission.source, ", 1, (size_t)(t"));
+  Test::assert(codegenContains(&emission.source, ", 1, (size_t)(("));
+  Test::assert(codegenContains(&emission.source, " : 0), stderr);"));
   Test::assert(codegenContains(&emission.source, "fputc('\\n', stderr);"));
   Test::assert(!codegenContains(&emission.source, "%.*s"));
 }

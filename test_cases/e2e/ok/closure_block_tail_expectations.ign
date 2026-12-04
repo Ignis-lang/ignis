@@ -1,0 +1,36 @@
+// A closure's value tail is held to its declared return type only when that is
+// a concrete value type: an alias of one is followed, `void` discards any tail,
+// and a block tail may use the closure's own locals.
+
+type Count = u64;
+type Nothing = void;
+
+function main(): i32 {
+  let aliased = (): Count -> {
+    let base: Count = 40;
+    base + 2
+  };
+  let discarded = (): void -> {
+    let local: i32 = 1;
+    local + 1
+  };
+  let aliasedVoid = (): Nothing -> {
+    let local: i32 = 5;
+    local * 2
+  };
+  let literal = (): u8 -> {
+    let offset: u8 = 1;
+    offset + 199
+  };
+
+  discarded();
+  aliasedVoid();
+
+  if (aliased() != 42) {
+    return 1;
+  }
+  if (literal() != 200) {
+    return 2;
+  }
+  return 0;
+}

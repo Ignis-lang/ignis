@@ -48,6 +48,7 @@ import Bounds from "../analyzer/bounds";
 import Capture from "../analyzer/capture";
 import Lowering from "../analyzer/lowering";
 import Mono from "../analyzer/mono";
+import Output from "@compiler::output";
 
 import NavigationIndex, buildNavigationIndex from "./navigation";
 
@@ -438,7 +439,7 @@ function analyzeParsedModules(
 
   // The later passes add definitions to the stores and rewrite the HIR they
   // lower, so they run once the navigation data has copied what it needs.
-  if (program.analysisErrors == 0) {
+  if (program.frontendErrors == 0 && program.analysisErrors == 0) {
     collectLaterPassDiagnostics(&mut defStore, &mut typeStore, &mut symbols, program, &records);
   }
 
@@ -452,8 +453,9 @@ function analyzeParsedModules(
 /// its order, so both report the same diagnostics.
 ///
 /// Lowering is the one step that can leave error nodes in the HIR, and the
-/// passes after it assume none: when it does, nothing more runs and the
-/// analyzer's diagnostics stand alone.
+/// passes after it assume none: a module whose lowering left one stops every
+/// pass right there, before its bound and capture checks, and the
+/// diagnostics gathered so far stand alone.
 function collectLaterPassDiagnostics(
   defStore: &mut Analyzer::DefinitionStore,
   typeStore: &mut Analyzer::TypeStore,
@@ -478,10 +480,15 @@ function collectLaterPassDiagnostics(
 
     Lowering::lowerModuleInto(defStore, typeStore, symbols, module, &analysisRecord.output, &mut programHir);
 
+    if (hasHirErrorNodesFrom(&programHir, moduleNodeStart)) {
+      return;
+    }
+
     // Bounds are judged before closure conversion moves closure bodies into
     // functions of their own, which no longer see the enclosing function's
     // type parameters.
     let boundDiagnostics: DiagnosticBag = Bounds::checkBodies(defStore, typeStore, symbols, &programHir, moduleBodyStart);
+    collectBag(&boundDiagnostics, &program.files, moduleIndex, &mut program.pending);
     Analyzer::appendDiagnostics(&mut hirDiagnostics, &boundDiagnostics);
 
     let captureDiagnostics: DiagnosticBag = Capture::populateModuleClosureCaptures(
@@ -491,6 +498,7 @@ function collectLaterPassDiagnostics(
       &mut programHir,
       moduleNodeStart,
     );
+    collectBag(&captureDiagnostics, &program.files, moduleIndex, &mut program.pending);
     Analyzer::appendDiagnostics(&mut hirDiagnostics, &captureDiagnostics);
 
     let closureBoundDiagnostics: DiagnosticBag = Bounds::checkClosureCaptures(
@@ -500,6 +508,7 @@ function collectLaterPassDiagnostics(
       &programHir,
       moduleBodyStart,
     );
+    collectBag(&closureBoundDiagnostics, &program.files, moduleIndex, &mut program.pending);
     Analyzer::appendDiagnostics(&mut hirDiagnostics, &closureBoundDiagnostics);
 
     moduleIndex += 1;
@@ -508,16 +517,20 @@ function collectLaterPassDiagnostics(
   let rawFunctionDiagnostics: DiagnosticBag = Capture::reportNonCaptureFreeRawFunctions(defStore, typeStore, symbols, &programHir);
   Analyzer::appendDiagnostics(&mut hirDiagnostics, &rawFunctionDiagnostics);
 
-  collectBag(&hirDiagnostics, &program.files, 0, &mut program.pending);
+  // Raw functions belong to no one module; their spans name the file.
+  collectBag(&rawFunctionDiagnostics, &program.files, 0, &mut program.pending);
 
-  if (hasHirErrorNodes(&programHir) || countErrors(&hirDiagnostics) > 0) {
+  if (countErrors(&hirDiagnostics) > 0) {
     return;
   }
 
   let noRoots: Vector<u32> = Vector::new<u32>();
   let monoResult: Mono::MonoOutput = Mono::runWithRoots(defStore, typeStore, symbols, &programHir, false, &noRoots);
 
-  if (Mono::countRemainingGenerics(typeStore, &monoResult.hir) > 0) {
+  let remainingGenerics: u64 = Mono::countRemainingGenerics(typeStore, &monoResult.hir);
+
+  if (remainingGenerics > 0) {
+    Output::message(monoLeftoverNote(remainingGenerics));
     return;
   }
 
@@ -526,9 +539,15 @@ function collectLaterPassDiagnostics(
   collectBag(&checked.diagnostics, &program.files, 0, &mut program.pending);
 }
 
-/// True when lowering left an error node in `hir`.
-function hasHirErrorNodes(hir: &Hir::HirStore): boolean {
-  let mut index: u64 = 0;
+/// What the language server logs when monomorphization leaves `remaining`
+/// generic types, which skips the ownership and borrow check.
+export function monoLeftoverNote(remaining: u64): String {
+  return `[ignis-lsp] monomorphization left ${remaining} generic types: the ownership and borrow check was skipped`;
+}
+
+/// True when lowering left an error node among the HIR nodes from `start` on.
+export function hasHirErrorNodesFrom(hir: &Hir::HirStore, start: u64): boolean {
+  let mut index: u64 = start;
 
   while (index < hir.nodes.length()) {
     if (let Option::SOME(node) = hir.nodes.get(index)) {
