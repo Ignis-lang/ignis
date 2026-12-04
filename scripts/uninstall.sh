@@ -81,13 +81,19 @@ fi
 # builds and matches the same profile block.
 normalize_prefix() {
   local trimmed="$PREFIX" resolved
+  PREFIX_TYPED="${PREFIX_TYPED-$PREFIX}"
   while [[ "$trimmed" == */ ]] && [[ "$trimmed" != "/" ]]; do
     trimmed="${trimmed%/}"
   done
+  PREFIX_TRIMMED="${PREFIX_TRIMMED-$trimmed}"
   if [[ -d "$trimmed" ]] && resolved="$(cd -P -- "$trimmed" 2>/dev/null && pwd -P)" && [[ -n "$resolved" ]]; then
     trimmed="$resolved"
   fi
   PREFIX="$trimmed"
+  if [[ "$PREFIX" == *$'\n'* ]] || [[ "$PREFIX" == *$'\r'* ]]; then
+    error "The prefix must not contain a newline or carriage return"
+    exit 1
+  fi
 }
 
 normalize_prefix
@@ -193,12 +199,29 @@ profile_owner_ok() {
 
 profile_start_mark() { echo "# >>> ignis [$PREFIX] >>>"; }
 
+# Prints $1 with the blocks written under this prefix's other spellings (the
+# prefix as typed, or without trailing slashes) rewritten to the canonical
+# prefix, so the matching below sees one spelling.
+canonical_spelling() {
+  IGNIS_AWK_CANON="$PREFIX" IGNIS_AWK_ALIASES="$PREFIX_TYPED"$'\n'"$PREFIX_TRIMMED" awk '
+    BEGIN { canon = ENVIRON["IGNIS_AWK_CANON"]; count = split(ENVIRON["IGNIS_AWK_ALIASES"], alias, "\n") }
+    {
+      for (i = 1; i <= count; i++) {
+        if ($0 == "# >>> ignis [" alias[i] "] >>>") $0 = "# >>> ignis [" canon "] >>>"
+        else if ($0 == "export IGNIS_STD_PATH=\"" alias[i] "/share/ignis/std\"") $0 = "export IGNIS_STD_PATH=\"" canon "/share/ignis/std\""
+        else if ($0 == "set -gx IGNIS_STD_PATH \"" alias[i] "/share/ignis/std\"") $0 = "set -gx IGNIS_STD_PATH \"" canon "/share/ignis/std\""
+      }
+      print
+    }
+  ' "$1"
+}
+
 # Print $1 without this prefix's block (and the blank lines before it); the
 # exit status is 0 when such a block was found and 3 when not. A block with the
 # previous installer's unprefixed markers counts as this prefix's when its
 # IGNIS_STD_PATH names this prefix; any other block is kept.
 strip_profile_block() {
-  IGNIS_AWK_START="$(profile_start_mark)" \
+  canonical_spelling "$1" | IGNIS_AWK_START="$(profile_start_mark)" \
     IGNIS_AWK_STD_POSIX="export IGNIS_STD_PATH=\"$PREFIX/share/ignis/std\"" \
     IGNIS_AWK_STD_FISH="set -gx IGNIS_STD_PATH \"$PREFIX/share/ignis/std\"" \
     awk '
@@ -226,7 +249,7 @@ strip_profile_block() {
     $0 == "" { pending++; next }
     { flush_pending(); print }
     END { if (buffering) printf "%s", buffer; flush_pending(); exit found ? 0 : 3 }
-  ' "$1"
+  '
 }
 
 profile_markers_balanced() {
@@ -248,7 +271,7 @@ profile_markers_balanced() {
 # installer's unprefixed markers that does not name this prefix. A legacy block
 # is attributed through its IGNIS_STD_PATH line, "(unknown)" without one.
 foreign_profile_blocks() {
-  IGNIS_AWK_START="$(profile_start_mark)" \
+  canonical_spelling "$1" | IGNIS_AWK_START="$(profile_start_mark)" \
     IGNIS_AWK_STD_POSIX="export IGNIS_STD_PATH=\"$PREFIX/share/ignis/std\"" \
     IGNIS_AWK_STD_FISH="set -gx IGNIS_STD_PATH \"$PREFIX/share/ignis/std\"" \
     awk '
@@ -283,7 +306,7 @@ foreign_profile_blocks() {
     index($0, "# >>> ignis [") == 1 && substr($0, length($0) - 4) == "] >>>" {
       print substr($0, 14, length($0) - 18); skip = 1; next
     }
-  ' "$1"
+  '
 }
 
 # Warns, naming the profile and the block's prefix, about each ignis block in

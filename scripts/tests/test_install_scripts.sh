@@ -502,6 +502,22 @@ run_install --prefix "$PREFIX_A"
 bash "$UNINSTALL" --prefix "$PREFIX_A//" --force </dev/null >/dev/null 2>&1
 check "uninstall with repeated trailing slashes removes the block" test "$(blocks)" = 0
 
+# (a2) a block written with the prefix as typed (the baseline spelling)
+for typed in "$PREFIX_A/" "$LINK_A"; do
+  reset
+  run_install --prefix "$PREFIX_A"
+  printf 'export FOO=1\n\n# >>> ignis [%s] >>>\nexport IGNIS_STD_PATH="%s/share/ignis/std"\n# <<< ignis [%s] <<<\n' "$typed" "$typed" "$typed" > "$IGNIS_PROFILE_FILE"
+  bash "$UNINSTALL" --prefix "$typed" --force </dev/null >"$SANDBOX/out.txt" 2>&1
+  check "typed $typed: uninstall removes the block" test "$(blocks)" = 0
+  check "typed $typed: uninstall does not call it foreign" sh -c "! grep -qF 'another prefix' '$SANDBOX/out.txt' && ! grep -qF 'ignis block for prefix' '$SANDBOX/out.txt'"
+  run_install --prefix "$PREFIX_A"
+  printf 'export FOO=1\n\n# >>> ignis [%s] >>>\nexport IGNIS_STD_PATH="%s/share/ignis/std"\n# <<< ignis [%s] <<<\n' "$typed" "$typed" "$typed" > "$IGNIS_PROFILE_FILE"
+  run_install --prefix "$typed"
+  check "typed $typed: install replaces the block" test "$(blocks)" = 1
+  check "typed $typed: install replaces it with the canonical one" grep -qxF "# >>> ignis [$PREFIX_A] >>>" "$IGNIS_PROFILE_FILE"
+  check "typed $typed: install raises no foreign warning" sh -c "! grep -qF 'ignis block for prefix' '$SANDBOX/out.txt'"
+done
+
 # (b) a block that is not this prefix's is named in a warning
 reset
 run_install --prefix "$PREFIX_A"
